@@ -1,0 +1,187 @@
+namespace vena
+
+test "cycling shortcuts leave unrelated key combinations alone" {
+    assert shortcut(IDLE, COMMAND, 48, COMMAND) == NEXT
+    assert shortcut(IDLE, COMMAND, 48, COMMAND | SHIFT) == PREV
+    assert shortcut(IDLE, COMMAND, 50, COMMAND) == APP
+    assert shortcut(IDLE, COMMAND, 50, COMMAND | SHIFT) == APP_REV
+    assert shortcut(CYCLE, COMMAND, 50, COMMAND) == PREV
+    assert shortcut(IDLE, OPTION, 48, COMMAND) == PASS
+    assert shortcut(IDLE, OPTION, 48, OPTION) == NEXT
+    assert shortcut(IDLE, COMMAND, 48, COMMAND | CONTROL) == PASS
+    assert shortcut(IDLE, COMMAND, 13, COMMAND) == PASS
+    assert shortcut(SIDEBAR, COMMAND, 13, COMMAND) == PASS
+    assert shortcut(CYCLE, COMMAND, 13, COMMAND | OPTION) == CLOSE
+    assert shortcut(CYCLE, COMMAND, 22, COMMAND) == PICK + 6
+    assert shortcut(SEARCH, COMMAND, 22, 0) == TYPE
+    assert shortcut(SEARCH, COMMAND, 51, COMMAND) == CLEAR
+    assert shortcut(SEARCH, COMMAND, 51, 0) == BACK
+    assert shortcut(SEARCH, COMMAND, 126, FN) == PREV
+    assert shortcut(SEARCH, COMMAND, 49, CONTROL) == TOGGLE
+}
+
+test "fast search does not claim ordinary Fn navigation or emoji" {
+    assert starts_fast(11, FN)
+    assert !starts_fast(11, COMMAND | FN)
+    assert !starts_fast(126, FN)
+    assert !starts_fast(14, FN)
+    assert !starts_fast(11, 0)
+}
+
+test "a switcher chord predicts its state before the main loop drains" {
+    assert after_key(IDLE, NEXT) == CYCLE
+    assert after_key(CYCLE, TOGGLE) == SEARCH
+    assert after_key(SEARCH, PREV) == SEARCH
+    assert after_key(SEARCH, TOGGLE) == IDLE
+    assert after_key(CYCLE, COMMIT) == IDLE
+    assert after_key(CYCLE, PICK + 3) == IDLE
+}
+
+priv extern service KeyProbe {
+    fn event(source: u64, key: u16, down: bool) -> u64 = "CGEventCreateKeyboardEvent"
+    fn flags(event: u64, flags: u64) = "CGEventSetFlags"
+    fn string(event: u64, n: u64, @ptr chars: [u16]) = "CGEventKeyboardSetUnicodeString"
+}
+
+test "unposted CGEvents pair suppression, UTF-16 fast search and modifier release" {
+    provide { std.Unsafe } {
+        provide { Kit, Keys, KeyProbe } {
+            let pool = Kit.pool()
+            defer Kit.drain(pool)
+            let tap = Keys.alloc(QUEUE + SLOTS * STRIDE, 8)
+            configure(tap, "", false, false)
+            fast_search(tap, true)
+            let tab = KeyProbe.event(0, 48, true)
+            KeyProbe.flags(tab, COMMAND)
+            let release = KeyProbe.event(0, 55, false)
+            KeyProbe.flags(release, 0)
+            assert vena_key_event(0, 10, tab, tap) == 0
+            assert vena_key_event(0, 11, tab, tap) == 0
+            assert vena_key_event(0, 12, release, tap) == release
+            assert read_key(tap) == "next"
+            assert read_key(tap) == "commit"
+            assert read_key(tap) == ""
+            let key = KeyProbe.event(0, 11, true)
+            KeyProbe.flags(key, FN)
+            let chars: [u16; 1] = [233]
+            KeyProbe.string(key, 1, chars)
+            assert vena_key_event(0, 10, key, tap) == 0
+            assert vena_key_event(0, 11, key, tap) == 0
+            let fn_up = KeyProbe.event(0, 63, false)
+            defer Keys.release(fn_up)
+            KeyProbe.flags(fn_up, 0)
+            assert vena_key_event(0, 12, fn_up, tap) == fn_up
+            assert read_key(tap) == "fast"
+            assert read_key(tap) == "typeé"
+            assert read_key(tap) == "commit"
+            assert read_key(tap) == ""
+            configure(tap, "", false, true)
+            assert vena_key_event(0, 10, tab, tap) == tab
+            assert vena_key_event(0, 11, tab, tap) == tab
+            assert read_key(tap) == ""
+            Keys.release(tab)
+            Keys.release(key)
+            Keys.release(release)
+            Keys.free(tap)
+        }
+    }
+}
+
+test "backquote repeats forward in an app but backwards in the recent list" {
+    let app_mode = after_key(IDLE, APP)
+    assert shortcut(app_mode, COMMAND, 50, COMMAND) == NEXT
+    assert after_key(app_mode, NEXT) == app_mode
+    assert shortcut(app_mode, COMMAND, 50, COMMAND | SHIFT) == PREV
+    assert shortcut(CYCLE, COMMAND, 50, COMMAND) == PREV
+    assert after_key(app_mode, COMMIT) == IDLE
+}
+
+test "typing a name while cycling cannot close, hide, minimize, save or quit" {
+    for modifier in [COMMAND, OPTION] {
+        for mode in [CYCLE, APP_CYCLE, FILTER] {
+            for code in [13u64, 4, 46, 1, 12, 6, 14, 11] {
+                assert shortcut(mode, modifier, code, modifier) == TYPE
+                assert shortcut(mode, modifier, code, modifier | SHIFT) == TYPE
+                assert shortcut(IDLE, modifier, code, modifier) == PASS
+            }
+            assert shortcut(mode, modifier, 12, OPTION | COMMAND) == QUIT
+            assert shortcut(mode, modifier, 46, OPTION | COMMAND) == MINIMIZE
+            assert shortcut(mode, modifier, 4, OPTION | COMMAND) == HIDE
+            assert shortcut(mode, modifier, 13, OPTION | COMMAND) == CLOSE
+            assert shortcut(mode, modifier, 51, modifier) == BACK
+            assert shortcut(mode, modifier, 51, modifier | SHIFT) == CLEAR
+            assert shortcut(mode, modifier, 53, modifier) == CANCEL
+            assert shortcut(mode, modifier, 48, modifier) == NEXT
+            assert after_key(mode, TYPE) == FILTER
+        }
+    }
+    assert shortcut(FILTER, COMMAND, 18, COMMAND) == TYPE
+    assert shortcut(SEARCH, COMMAND, 13, COMMAND) == CLOSE
+    assert after_key(SEARCH, TYPE) == SEARCH
+    assert after_key(FILTER, COMMIT) == IDLE
+}
+
+test "a single event batch keeps the first character and commits on modifier release" {
+    provide { std.Unsafe } {
+        provide { Kit, Keys, KeyProbe } {
+            let pool = Kit.pool()
+            defer Kit.drain(pool)
+            let tap = Keys.alloc(QUEUE + SLOTS * STRIDE, 8)
+            defer Keys.free(tap)
+            configure(tap, "", false, false)
+            let tab = KeyProbe.event(0, 48, true)
+            defer Keys.release(tab)
+            KeyProbe.flags(tab, COMMAND)
+            assert vena_key_event(0, 10, tab, tap) == 0
+            assert vena_key_event(0, 11, tab, tap) == 0
+            let key = KeyProbe.event(0, 13, true)
+            defer Keys.release(key)
+            KeyProbe.flags(key, COMMAND)
+            let letters: [u16; 1] = [119]
+            KeyProbe.string(key, 1, letters)
+            assert vena_key_event(0, 10, key, tap) == 0
+            assert vena_key_event(0, 11, key, tap) == 0
+            let up = KeyProbe.event(0, 55, false)
+            defer Keys.release(up)
+            KeyProbe.flags(up, 0)
+            assert vena_key_event(0, 12, up, tap) == up
+            assert read_key(tap) == "next"
+            assert read_key(tap) == "typew"
+            assert read_key(tap) == "commit"
+            assert read_key(tap) == ""
+            configure(tap, "recent", false, false)
+            for _ in 0..SLOTS {
+                assert vena_key_event(0, 10, key, tap) == 0
+                assert vena_key_event(0, 11, key, tap) == 0
+            }
+            assert vena_key_event(0, 12, up, tap) == up
+            for _ in 0..(SLOTS - 2) { assert read_key(tap) == "typew" }
+            assert read_key(tap) == "commit"
+            assert read_key(tap) == ""
+        }
+    }
+}
+
+test "unrelated flags cannot commit a pending filter" {
+    provide { std.Unsafe } {
+        provide { Kit, Keys, KeyProbe } {
+            let tap = Keys.alloc(QUEUE + SLOTS * STRIDE, 8)
+            defer Keys.free(tap)
+            for option in [false, true] {
+                configure(tap, "filter", option, false)
+                let shift = KeyProbe.event(0, 56, false)
+                defer Keys.release(shift)
+                KeyProbe.flags(shift, 0)
+                assert vena_key_event(0, 12, shift, tap) == shift
+                let release = KeyProbe.event(0, if option { 61 } else { 54 }, false)
+                defer Keys.release(release)
+                KeyProbe.flags(release, if option { OPTION } else { COMMAND })
+                assert vena_key_event(0, 12, release, tap) == release
+                assert read_key(tap) == ""
+                KeyProbe.flags(release, 0)
+                assert vena_key_event(0, 12, release, tap) == release
+                assert read_key(tap) == "commit"
+            }
+        }
+    }
+}

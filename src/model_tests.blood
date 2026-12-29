@@ -1,0 +1,130 @@
+namespace vena
+
+priv fn sample() -> Vec<Row> {
+    [
+        Row { app: "Safari", title: "News", pid: 1, window: 1, owner: 0, hidden: false, minimized: false },
+        Row { app: "Mail", title: "Inbox", pid: 2, window: 2, owner: 0, hidden: false, minimized: false },
+        Row { app: "Safari", title: "New York Times", pid: 1, window: 3, owner: 0, hidden: false, minimized: true },
+    ]
+}
+
+test "quick switch, reverse wrap and app-only cycling" {
+    let p = Picker {}
+    picker_start(mut p, "recent", sample(), false)
+    assert p.selected == 1
+    picker_step(mut p, false)
+    picker_step(mut p, false)
+    assert p.selected == 0
+    picker_step(mut p, true)
+    assert p.selected == 2
+    picker_start(mut p, "app", sample(), true)
+    assert p.items.len() == 2 && p.items[p.selected].window == 3
+}
+
+test "acronyms, runs, multi-field and unicode matching" {
+    assert score("Google Chrome", "gc") > score("Generic", "gc")
+    assert score("Mail", "mai") > score("Mars orbit", "mai")
+    assert score("Safari New York Times", "sa nyt") >= 0
+    assert score("Árbol", "ár") >= 0
+    assert score("abc", "cba") == -1
+}
+
+test "short queries learn the chosen window within the session" {
+    let p = Picker {}
+    picker_start(mut p, "search", sample(), false)
+    picker_edit(mut p, "types", sample())
+    assert p.items[0].window == 1
+    picker_step(mut p, false)
+    picker_remember(mut p)
+    picker_start(mut p, "search", sample(), false)
+    picker_edit(mut p, "typeS", sample())
+    assert p.items[0].window == 3
+    picker_edit(mut p, "type🪟", sample())
+    assert p.items.is_empty()
+    picker_step(mut p, true)
+    picker_edit(mut p, "backspace", sample())
+    assert p.query == "S" && p.items.len() == 2
+}
+
+test "edge list groups applications alphabetically" {
+    let p = Picker {}
+    picker_start(mut p, "right", sample(), false)
+    assert p.items[0].app == "Mail"
+    picker_start(mut p, "recent", [], true)
+    assert p.items.is_empty() && p.selected == 0
+}
+
+test "sampling a new front window preserves the order of all other windows" {
+    let rows = sample()
+    promote(mut rows, 2)
+    assert rows[0].window == 3 && rows[1].window == 1 && rows[2].window == 2
+    promote(mut rows, rows.len())
+    assert rows[0].window == 3 && rows[1].window == 1 && rows[2].window == 2
+}
+
+test "a learned choice cannot resurrect a missing window" {
+    let p = Picker {}
+    let rows = sample()
+    picker_start(mut p, "search", rows, false)
+    picker_edit(mut p, "types", rows)
+    picker_step(mut p, false)
+    picker_remember(mut p)
+    picker_filter(mut p, rows.slice(0, 2))
+    assert p.items.len() == 1 && p.items[0].window == 1
+}
+
+test "type directly after Tab, edit the filter and return to the previous window" {
+    let p = Picker {}
+    let rows = sample()
+    picker_start(mut p, "recent", rows, false)
+    picker_edit(mut p, "typen", rows)
+    picker_edit(mut p, "typeyt", rows)
+    assert p.mode == "filter" && p.query == "nyt"
+    assert p.items.len() == 1 && p.items[0].window == 3
+    picker_edit(mut p, "typez", rows)
+    assert p.items.is_empty()
+    picker_edit(mut p, "backspace", rows)
+    assert p.items.len() == 1
+    picker_edit(mut p, "clear", rows)
+    assert p.mode == "recent" && p.selected == 1 && p.items.len() == 3
+}
+
+test "app-only search stays on the original app after a catalog refresh" {
+    let p = Picker {}
+    let rows = sample()
+    picker_start(mut p, "app", rows, false)
+    picker_edit(mut p, "typemail", rows)
+    assert p.items.is_empty()
+    promote(mut rows, 1)
+    picker_edit(mut p, "clear", rows)
+    assert p.mode == "app" && p.items.len() == 2 && p.items[0].pid == 1
+    picker_start(mut p, "search", rows, false)
+    picker_edit(mut p, "typemail", rows)
+    assert p.mode == "search" && p.items.len() == 1 && p.items[0].pid == 2
+}
+
+priv fn score(label: str, query: str) -> i64 {
+    let highlights: Vec<Range> = []
+    rank(label, query, mut highlights)
+}
+
+test "highlight the winning run across a UTF-16 title, not an earlier scattered match" {
+    let marks: Vec<Range> = []
+    assert rank("Ghostty 🪟 Status", "st", mut marks) > 0
+    assert marks.len() == 2
+    assert marks[0].at == 12 && marks[1].at == 11
+}
+
+test "learn short queries by character count, including non-ASCII text" {
+    let p = Picker {}
+    let rows = sample()
+    rows[0].title = "東京 1"
+    rows[1].title = "東京 2"
+    picker_start(mut p, "search", rows, false)
+    picker_edit(mut p, "type東京", rows)
+    picker_step(mut p, false)
+    let choice = p.items[p.selected].window
+    picker_remember(mut p)
+    picker_filter(mut p, rows)
+    assert p.items[0].window == choice
+}

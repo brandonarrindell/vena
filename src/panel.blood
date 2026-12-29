@@ -1,0 +1,366 @@
+/// A single nonactivating panel, with its own viewport. AppKit screen and view
+/// coordinates are bottom-up. Row numbers and scroll offsets are top-down.
+namespace vena
+
+priv extern service UI {
+    @objc("addAttribute:value:range:") fn attribute(string: Obj, key: u64, value: u64, move r: Range)
+    @objc("colorWithAlphaComponent:") fn alpha(color: Obj, opacity: f64) -> u64
+    @objc("blendedColorWithFraction:ofColor:") fn blend(color: Obj, amount: f64, other: u64) -> u64
+    @objc("setAlphaValue:") fn opacity(view: Obj, value: f64)
+    @objc("mouseLocation") fn mouse(cls: Obj) -> Point
+    @objc("visibleFrame") fn visible(screen: Obj) -> Rect
+    @objc("initWithContentRect:styleMask:backing:defer:") fn panel(obj: Obj, move at: Rect, style: u64, backing: u64, later: bool) -> u64
+    @objc("setFrame:display:") fn resize(panel: Obj, move at: Rect, display: bool)
+    @objc("initWithFrame:") fn view(obj: Obj, move at: Rect) -> u64
+    @objc("setFrame:") fn place(view: Obj, move at: Rect)
+    @objc("setCornerRadius:") fn radius(layer: Obj, amount: f64)
+    @objc("systemFontOfSize:weight:") fn font(cls: Obj, size: f64, weight: f64) -> u64
+}
+
+priv const LINE_HEIGHT: f64 = 34.0
+priv const INSET: f64 = 8.0
+
+priv fn pointer() -> Point needs { Kit, UI } {
+    UI.mouse(Obj { raw: Kit.cls(c"NSEvent") })
+}
+
+priv fn contains_point(r: Rect, p: Point) -> bool {
+    p.x >= r.x && p.x < r.x + r.w && p.y >= r.y && p.y < r.y + r.h
+}
+
+priv fn display_at(p: Point) -> Obj needs { Kit } {
+    let cls = Kit.cls(c"NSScreen")
+    let all = msg(cls, c"screens")
+    for i in 0..msg(all, c"count") {
+        let screen = Obj { raw: msg1(all, c"objectAtIndex:", i) }
+        if contains_point(Kit.frame(screen), p) { return screen }
+    }
+    Obj { raw: msg(cls, c"mainScreen") }
+}
+
+priv fn edge() -> str needs { Kit, UI } {
+    let p = pointer()
+    let frame = Kit.frame(display_at(p))
+    // Leave hot corners and the menu bar alone.
+    if p.y < frame.y + 32.0 || p.y >= frame.y + frame.h - 32.0 { return "" }
+    if p.x <= frame.x + 1.0 { return "left" }
+    if p.x >= frame.x + frame.w - 2.0 { return "right" }
+    ""
+}
+
+priv fn header(mode: str) -> f64 {
+    if mode == "search" || mode == "filter" || mode == "recent" || mode == "app" { 38.0 } else { 0.0 }
+}
+
+priv fn anchored_y(area: Rect, previous: Rect, height: f64) -> f64 {
+    std.num.max(area.y, std.num.min(previous.y + previous.h, area.y + area.h) - height)
+}
+
+priv fn panel_frame(display: Obj, p: Point, count: u64, mode: str) -> Rect needs { Kit, UI } {
+    let screen = Kit.frame(display)
+    let area = UI.visible(display)
+    let side = sidebar(mode)
+    let w = std.num.min(if side { 286.0 } else { 682.0 }, area.w - 24.0)
+    let fixed = 2.0 * INSET + header(mode)
+    let limit = std.num.max(1.0, ((area.h - fixed - 54.0) / LINE_HEIGHT).floor())
+    let h = fixed + LINE_HEIGHT * std.num.min(limit, std.num.max(1.0, count.to_f64()))
+    let x = match mode {
+        "left" => screen.x
+        "right" => screen.x + screen.w - w
+        _ => area.x + (area.w - w) / 2.0
+    }
+    let y = if side { p.y - h / 2.0 } else { area.y + area.h * 0.60 - h / 2.0 }
+    Rect { x: x.floor(), y: std.num.max(area.y, std.num.min(y, area.y + area.h - h)).floor(), w, h }
+}
+
+priv fn new_panel(at: Rect) -> u64 needs { Kit, UI } {
+    let obj = Obj { raw: msg(Kit.cls(c"NSPanel"), c"alloc") }
+    let panel = UI.panel(obj, at, 128, 2, false)
+    let _ = msg1(panel, c"setReleasedWhenClosed:", 0)
+    let _ = msg1(panel, c"setHidesOnDeactivate:", 0)
+    let _ = msg1(panel, c"setOpaque:", 0)
+    let _ = msg1(panel, c"setBackgroundColor:", msg(Kit.cls(c"NSColor"), c"clearColor"))
+    let _ = msg1(panel, c"setHasShadow:", 1)
+    let _ = msg1(panel, c"setAcceptsMouseMovedEvents:", 1)
+    let _ = msg1(panel, c"setAnimationBehavior:", 2)
+    let _ = msg1(panel, c"setLevel:", 25)
+    // All Spaces, transient, ignores cycle, full-screen auxiliary, joins all apps.
+    let _ = msg1(panel, c"setCollectionBehavior:", 1 | 8 | 64 | 256 | 262144)
+    let _ = msg1(panel, c"setTitle:", ns("Vena"))
+    panel
+}
+
+priv fn rounded(view: u64, radius: f64) -> u64 needs { Kit, UI } {
+    let _ = msg1(view, c"setWantsLayer:", 1)
+    let layer = msg(view, c"layer")
+    UI.radius(Obj { raw: layer }, radius)
+    let _ = msg1(layer, c"setMasksToBounds:", 1)
+    layer
+}
+
+priv fn child(parent: u64, kind: std.ffi.CStr, rect: Rect) -> u64 needs { Kit, UI } {
+    let obj = Obj { raw: msg(Kit.cls(kind), c"alloc") }
+    let view = Kit.auto(UI.view(obj, rect))
+    let _ = msg1(parent, c"addSubview:", view)
+    view
+}
+
+/// Each row owns fixed slots. Reuse its AppKit controls while tabbing or
+/// typing, so the blur and the text system need not be rebuilt per keystroke.
+priv fn slot(parent: u64, index: u64) -> u64 needs { Kit } {
+    let views = msg(parent, c"subviews")
+    if index < msg(views, c"count") { msg1(views, c"objectAtIndex:", index) } else { 0 }
+}
+
+priv fn label(parent: u64, index: u64, at: Rect, s: str, color: u64, size: f64, weight: f64, alignment: u64) needs { Kit, UI } {
+    let field = slot(parent, index)
+    if field == 0 {
+        field = msg1(Kit.cls(c"NSTextField"), c"labelWithString:", ns(""))
+        let _ = msg1(field, c"setFont:", UI.font(Obj { raw: Kit.cls(c"NSFont") }, size, weight))
+        let _ = msg1(field, c"setAlignment:", alignment)
+        let _ = msg1(field, c"setMaximumNumberOfLines:", 1)
+        let _ = msg1(field, c"setLineBreakMode:", 4)
+        let _ = msg1(parent, c"addSubview:", field)
+    }
+    let _ = msg1(field, c"setStringValue:", ns(s))
+    let _ = msg1(field, c"setTextColor:", color)
+    UI.place(Obj { raw: field }, at)
+}
+
+priv fn glyph(parent: u64, at: Rect, image: u64, tint: u64) needs { Kit, UI } {
+    let icon = slot(parent, 0)
+    if icon == 0 {
+        icon = child(parent, c"NSImageView", at)
+        let _ = msg1(icon, c"setImageScaling:", 3)
+    }
+    UI.place(Obj { raw: icon }, at)
+    let _ = msg1(icon, c"setImage:", image)
+    if tint != 0 { let _ = msg1(icon, c"setContentTintColor:", tint) }
+}
+
+priv fn search_header(parent: u64, w: f64, query: str, rows: Vec<Row>, mode: str, selected: u64) needs { Kit, UI } {
+    let colors = Kit.cls(c"NSColor")
+    let muted = msg(colors, c"secondaryLabelColor")
+    let magnifier = msg2(Kit.cls(c"NSImage"), c"imageWithSystemSymbolName:accessibilityDescription:", ns("magnifyingglass"), ns("Search"))
+    glyph(parent, Rect { x: 21.0, y: 10.0, w: 15.0, h: 15.0 }, magnifier, if mode == "search" || !query.is_empty() { msg(colors, c"systemPinkColor") } else { muted })
+    let ink = if query.is_empty() { muted } else { msg(colors, c"labelColor") }
+    let count = rows.len()
+    let title = if !query.is_empty() { query.clone() }
+        else if mode == "app" && count > 0 { "Filter ${rows[0].app} windows" }
+        else if mode == "recent" { "Type to filter windows" }
+        else { "Search windows and apps" }
+    label(parent, 1, Rect { x: 48.0, y: 8.0, w: w - 155.0, h: 19.0 }, title, ink, 14.0, 0.0, 0)
+    let _ = msg1(slot(parent, 1), c"setLineBreakMode:", 3)
+    let summary = if count == 0 { "" }
+        else if query.is_empty() || count > 9 { "${selected + 1} of $count" }
+        else if count == 1 { "1 result" } else { "$count results" }
+    label(parent, 2, Rect { x: w - 106.0, y: 10.0, w: 86.0, h: 16.0 }, summary, muted, 12.0, 0.0, 2)
+    let rect = Rect { x: 18.0, y: 0.0, w: w - 36.0, h: 0.5 }
+    let line = slot(parent, 3)
+    if line == 0 { line = child(parent, c"NSView", rect) }
+    UI.place(Obj { raw: line }, rect)
+    let _ = msg1(rounded(line, 0.0), c"setBackgroundColor:", msg(msg(colors, c"separatorColor"), c"CGColor"))
+}
+
+priv fn highlight(field: u64, ranges: Vec<Range>, start: u64, accent: u64, size: f64) needs { Kit, UI } {
+    let value = Kit.auto(msg(msg(field, c"attributedStringValue"), c"mutableCopy"))
+    let end = start + msg(value, c"length")
+    let bold = UI.font(Obj { raw: Kit.cls(c"NSFont") }, size, 0.4)
+    for part in ranges {
+        if part.at < start || part.at + part.len > end { continue }
+        let range = Range { at: part.at - start, len: part.len }
+        UI.attribute(Obj { raw: value }, ns("NSFont"), bold, range)
+        UI.attribute(Obj { raw: value }, ns("NSColor"), accent, range)
+    }
+    let _ = msg1(field, c"setAttributedStringValue:", value)
+}
+
+// The number keys refer to the whole list, even after the viewport scrolls.
+// Once a query starts, the same keys enter text instead.
+priv fn row_key(mode: str, index: u64) -> str {
+    if (mode == "recent" || mode == "app") && index < 9 { "${index + 1}" } else { "" }
+}
+
+// Layer colors and blended text are resolved outside the AppKit draw pass.
+// Use the panel's own appearance, including high-contrast variants.
+priv fn contrast_base(panel: u64) -> u64 needs { Kit } {
+    let light = ns("NSAppearanceNameAqua")
+    let dark = ns("NSAppearanceNameDarkAqua")
+    let names = msg1(msg1(Kit.cls(c"NSArray"), c"arrayWithObject:", light), c"arrayByAddingObject:", dark)
+    let match_name = msg1(msg(panel, c"effectiveAppearance"), c"bestMatchFromAppearancesWithNames:", names)
+    let colors = Kit.cls(c"NSColor")
+    if msg1(match_name, c"isEqualToString:", dark) & 255 != 0 { msg(colors, c"whiteColor") }
+    else { msg(colors, c"blackColor") }
+}
+
+priv fn status_icon(strip: u64, right: f64, state: str, muted: u64) needs { Kit, UI } {
+    let at = Rect { x: right - 17.0, y: 9.0, w: 16.0, h: 16.0 }
+    let status = slot(strip, 3)
+    if status == 0 { status = child(strip, c"NSImageView", at) }
+    let _ = msg1(status, c"setHidden:", if state.is_empty() { 1 } else { 0 })
+    if !state.is_empty() {
+        let symbol = if state == "Minimized" { "arrow.down.right.and.arrow.up.left" } else { "eye.slash" }
+        let image = msg2(Kit.cls(c"NSImage"), c"imageWithSystemSymbolName:accessibilityDescription:", ns(symbol), ns(state))
+        UI.place(Obj { raw: status }, at)
+        let _ = msg1(status, c"setImage:", image)
+        let _ = msg1(status, c"setContentTintColor:", muted)
+        let _ = msg1(status, c"setToolTip:", ns(state))
+    }
+}
+
+priv fn needs_strong_selection() -> bool needs { Kit } {
+    let workspace = msg(Kit.cls(c"NSWorkspace"), c"sharedWorkspace")
+    msg(workspace, c"accessibilityDisplayShouldIncreaseContrast") & 255 != 0 ||
+        msg(workspace, c"accessibilityDisplayShouldDifferentiateWithoutColor") & 255 != 0
+}
+
+priv fn panel_row(strip: u64, w: f64, row: Row, mode: str, index: u64, selected: bool, base: u64) needs { Kit, UI } {
+    let side = sidebar(mode)
+    let colors = Kit.cls(c"NSColor")
+    let dark = base == msg(colors, c"whiteColor")
+    let rose = Obj { raw: msg(colors, c"systemPinkColor") }
+    // Keep selection visible without an outline when color cues are unavailable.
+    let strong = selected && needs_strong_selection()
+    let ink = if strong { msg(colors, c"alternateSelectedControlTextColor") } else { msg(colors, c"labelColor") }
+    let muted = if strong { ink } else { msg(colors, c"secondaryLabelColor") }
+    let fill = if strong { msg(colors, c"selectedContentBackgroundColor") }
+        else if selected { UI.alpha(rose, if dark { 0.20 } else { 0.13 }) }
+        else { 0 }
+    let _ = msg1(msg(strip, c"layer"), c"setBackgroundColor:", msg(fill, c"CGColor"))
+    let state = if row.minimized { "Minimized" } else if row.hidden { "Hidden" } else { "" }
+    let key = if mode == "search" && selected { "↵" } else { row_key(mode, index) }
+    let app_only = row.title.is_empty() || row.title == row.app
+    let title = if app_only { row.app.clone() } else { row.title.clone() }
+    let subtitle = if side || app_only || mode == "app" { "" } else { row.app.clone() }
+    let dimmed = !selected && !state.is_empty()
+    glyph(strip, Rect { x: 9.0, y: 5.0, w: 24.0, h: 24.0 }, msg(row.owner, c"icon"), 0)
+    UI.opacity(Obj { raw: slot(strip, 0) }, if dimmed { 0.58 } else { 1.0 })
+
+    // Reserve the key column even while filtering to avoid horizontal shifts.
+    let right = w - if side || mode == "browse" { 10.0 } else { 34.0 }
+    let left = 40.0
+    let end = right - if state.is_empty() { 0.0 } else { 25.0 }
+    // Align the two text baselines. Status and shortcut changes never move the app column.
+    let app_x = w - std.num.min(204.0, (w * 0.33).floor())
+    let title_end = if subtitle.is_empty() { end } else { app_x - 14.0 }
+    let title_color = if dimmed { muted } else { ink }
+    label(strip, 1, Rect { x: left, y: 8.0, w: title_end - left, h: 17.0 }, title, title_color, 13.0, 0.0, 0)
+    label(strip, 2, Rect { x: app_x, y: 8.0, w: std.num.max(0.0, end - app_x), h: 17.0 }, subtitle, muted, 13.0, 0.0, 0)
+    let field = slot(strip, 1)
+    let name = slot(strip, 2)
+    let path = title.contains("/") || title.contains(" — ")
+    let _ = msg1(field, c"setLineBreakMode:", if path { 5 } else { 4 })
+    if !side && !row.highlights.is_empty() {
+        let title_start = msg(ns(row.app), c"length") + 1
+        let accent = if strong { ink } else { UI.blend(rose, 0.58, base) }
+        if app_only { highlight(field, row.highlights, 0, accent, 13.0) }
+        else {
+            highlight(name, row.highlights, 0, accent, 13.0)
+            highlight(field, row.highlights, title_start, accent, 13.0)
+        }
+    }
+    status_icon(strip, right, state, muted)
+    label(strip, 4, Rect { x: w - 32.0, y: 9.0, w: 20.0, h: 16.0 }, key, if selected { ink } else { muted }, 12.0, 0.0, 2)
+}
+
+priv fn first_visible(first: u64, count: u64, selected: u64, capacity: u64) -> u64 {
+    if count <= capacity || capacity == 0 { return 0 }
+    if selected < first { return std.num.min(count - capacity, selected) }
+    if selected - first >= capacity { return std.num.min(count - capacity, selected - capacity + 1) }
+    std.num.min(count - capacity, first)
+}
+
+priv fn viewport_start(panel: u64) -> u64 needs { Kit } {
+    msg(msg(msg(panel, c"contentView"), c"identifier"), c"integerValue")
+}
+
+priv fn present(panel: u64, rows: Vec<Row>, selected: u64, mode: str, query: str) -> u64 needs { Kit, UI } {
+    layout(panel, rows, selected, mode, query, true)
+}
+
+priv fn layout(panel: u64, rows: Vec<Row>, selected: u64, mode: str, query: str, show: bool) -> u64 needs { Kit, UI } {
+    let p = pointer()
+    let showing = panel != 0 && msg(panel, c"isVisible") & 255 != 0
+    let previous_mode = if showing { text(msg(panel, c"identifier")) } else { "" }
+    let same = showing && previous_mode == mode
+    let anchored = same || (header(mode) > 0.0 && header(previous_mode) > 0.0)
+    let current = if anchored { msg(panel, c"screen") } else { 0 }
+    let display = if current != 0 { Obj { raw: current } } else { display_at(p) }
+    let frame = panel_frame(display, p, rows.len(), mode)
+    let side = sidebar(mode)
+    let first = if same { viewport_start(panel) } else { 0u64 }
+    // Anchor the search field and sidebar while matches come and go.
+    if anchored && (header(mode) > 0.0 || side) {
+        let previous = Kit.frame(Obj { raw: panel })
+        let area = UI.visible(display)
+        frame.y = anchored_y(area, previous, frame.h)
+    }
+    let w = if panel == 0 { new_panel(frame) } else { panel }
+    if !same { let _ = msg1(w, c"setIdentifier:", ns(mode)) }
+    UI.resize(Obj { raw: w }, frame, false)
+    let content = msg(w, c"contentView")
+    if panel == 0 {
+        let obj = Obj { raw: msg(Kit.cls(c"NSVisualEffectView"), c"alloc") }
+        let inner = Rect { x: 0.0, y: 0.0, w: frame.w, h: frame.h }
+        content = Kit.auto(UI.view(obj, inner))
+        let _ = msg1(content, c"setMaterial:", 5)
+        let _ = msg1(content, c"setState:", 1)
+        let _ = rounded(content, 16.0)
+        let canvas = child(content, c"NSView", inner)
+        let _ = msg1(canvas, c"setAutoresizingMask:", 2 | 16)
+        let _ = child(canvas, c"NSView", inner)
+        label(canvas, 1, Rect { x: INSET, y: 16.0, w: frame.w - 2.0 * INSET, h: 17.0 }, "", msg(Kit.cls(c"NSColor"), c"secondaryLabelColor"), 13.0, 0.0, 1)
+        let _ = msg1(slot(canvas, 1), c"setAutoresizingMask:", 2)
+        let _ = msg1(w, c"setContentView:", content)
+    }
+    let canvas = msg(msg(content, c"subviews"), c"lastObject")
+    let bar = slot(canvas, 0)
+    let _ = msg1(bar, c"setHidden:", if header(mode) > 0.0 { 0 } else { 1 })
+    if header(mode) > 0.0 {
+        UI.place(Obj { raw: bar }, Rect { x: 0.0, y: frame.h - header(mode), w: frame.w, h: header(mode) })
+        search_header(bar, frame.w, query, rows, mode, selected)
+    }
+    let empty = slot(canvas, 1)
+    if rows.is_empty() {
+        let message = if query.is_empty() { "No windows available" }
+            else if mode == "filter" { "No matches. Press ⇧⌫ to clear the filter." }
+            else { "No matches. Press ⌘⌫ to clear the search." }
+        let _ = msg1(empty, c"setStringValue:", ns(message))
+    }
+    let _ = msg1(empty, c"setHidden:", if rows.is_empty() { 0 } else { 1 })
+    let capacity = ((frame.h - 2.0 * INSET - header(mode)) / LINE_HEIGHT).to_u64()
+    let start = first_visible(first, rows.len(), selected, capacity)
+    let _ = msg1(content, c"setIdentifier:", ns("$start"))
+    let y = frame.h - INSET - header(mode)
+    let end = std.num.min(start + capacity, rows.len())
+    let base = contrast_base(w)
+    for i in start..end {
+        y -= LINE_HEIGHT
+        let rect = Rect { x: INSET, y, w: frame.w - INSET * 2.0, h: LINE_HEIGHT }
+        let strip = slot(canvas, 2 + i - start)
+        if strip == 0 {
+            strip = child(canvas, c"NSView", rect)
+            let _ = rounded(strip, 8.0)
+        }
+        UI.place(Obj { raw: strip }, rect)
+        panel_row(strip, rect.w, rows[i], mode, i, i == selected, base)
+    }
+    let subviews = msg(canvas, c"subviews")
+    while msg(subviews, c"count") > 2 + end - start {
+        let _ = msg(msg(subviews, c"lastObject"), c"removeFromSuperview")
+        subviews = msg(canvas, c"subviews")
+    }
+    if show && !showing { let _ = msg(w, c"orderFrontRegardless") }
+    w
+}
+
+priv fn hit(panel: u64, count: u64, _selected: u64, mode: str) -> i64 needs { Kit, UI } {
+    if panel == 0 || msg(panel, c"isVisible") & 255 == 0 { return -1 }
+    let frame = Kit.frame(Obj { raw: panel })
+    let p = pointer()
+    if !contains_point(frame, p) { return -1 }
+    let top = frame.y + frame.h - INSET - header(mode)
+    if p.y >= top || p.y < frame.y + INSET { return -2 }
+    let index = viewport_start(panel) + ((top - p.y) / LINE_HEIGHT).ceil().to_u64() - 1
+    if index < count { index.to_i64() } else { -2 }
+}

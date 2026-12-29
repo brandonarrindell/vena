@@ -1,0 +1,159 @@
+namespace vena
+
+priv struct Row {
+    priv app: str
+    priv title: str
+    priv pid: i32
+    priv owner: u64
+    priv window: u64
+    priv hidden: bool
+    priv minimized: bool
+    priv highlights: Vec<Range> = []
+}
+
+/// An alias deliberately outlives a scan without keeping an AX object alive.
+priv struct Alias { priv pid: i32, priv title: str }
+priv struct Picker {
+    priv mode: str = ""
+    priv query: str = ""
+    priv selected: u64 = 0
+    priv items: Vec<Row> = []
+    priv aliases: Map<str, Alias> = Map.new()
+    priv fast: bool = false
+    priv scope_pid: i32 = 0
+}
+
+priv fn sidebar(mode: str) -> bool { mode == "left" || mode == "right" }
+
+/// The back-pointers make highlighting follow the same word boundaries
+/// and consecutive runs as the ranking. Positions are Cocoa UTF-16 offsets.
+@derive(Copy) priv struct Hit { priv weight: i64 = -1, priv path: u64 = 0 }
+
+priv fn rank(label: str, query: str, mut highlights: Vec<Range>) -> i64 {
+    let needle: Vec<std.text.Char> = []
+    for c in query.chars() { if c != 32 { needle.push(std.text.lower_char(c)) } }
+    if needle.is_empty() { return 0 }
+    let best = Vec.filled(needle.len(), Hit {})
+    let last = Vec.filled(needle.len(), Hit {})
+    let paths: Vec<(u64, Range)> = []
+    let boundary = true
+    let pos: i64 = 0
+    let offset: u64 = 0
+    for c in label.chars() {
+        let lower = std.text.lower_char(c)
+        let units: u64 = if c > 65535 { 2 } else { 1 }
+        let bonus: i64 = if pos == 0 { 32 } else if boundary || c != lower { 22 } else { 0 }
+        let j = needle.len()
+        while j > 0 {
+            j -= 1
+            let hit = Hit {}
+            if lower == needle[j] {
+                if j == 0 {
+                    hit.weight = 20 + bonus - std.num.min(pos, 15)
+                } else if best[j - 1].weight >= 0 {
+                    hit = best[j - 1]
+                    let adjacent = last[j - 1]
+                    if adjacent.weight >= 0 && adjacent.weight + 16 > hit.weight {
+                        hit = adjacent
+                        hit.weight += 16
+                    }
+                    hit.weight += 20 + bonus
+                }
+                if hit.weight >= 0 {
+                    paths.push((hit.path, Range { at: offset, len: units }))
+                    hit.path = paths.len()
+                }
+            }
+            last[j] = hit
+            if hit.weight > best[j].weight { best[j] = hit }
+        }
+        pos += 1
+        offset += units
+        boundary = c <= 47 || (c >= 58 && c <= 64) || c == 95 || c == 8212
+    }
+    let winner = best[needle.len() - 1]
+    let path = winner.path
+    while path != 0 {
+        let (previous, range) = paths[path - 1]
+        highlights.push(range)
+        path = previous
+    }
+    winner.weight
+}
+
+priv fn picker_filter(mut p: Picker, rows: Vec<Row>) {
+    p.items.clear()
+    p.selected = 0
+    if rows.is_empty() { return }
+    let q = p.query.trim().lower()
+    let alias = p.aliases.lookup(q)
+    let ranks: Vec<(i64, u64, Vec<Range>)> = []
+    for i in 0..rows.len() {
+        let r = rows[i]
+        if p.scope_pid != 0 && r.pid != p.scope_pid { continue }
+        if q.is_empty() {
+            p.items.push(r.clone())
+            continue
+        }
+        let highlights: Vec<Range> = []
+        let weight = rank("${r.app} ${r.title}", q, mut highlights)
+        if weight < 0 { continue }
+        if alias is .Some(a) && a.pid == r.pid && a.title == r.title { weight += 10000 }
+        ranks.push((weight, i, highlights))
+    }
+    ranks.sort_by() { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { b.0.cmp(a.0) } }
+    for pair in ranks {
+        let row = rows[pair.1].clone()
+        row.highlights = pair.2.clone()
+        p.items.push(row)
+    }
+    if sidebar(p.mode) {
+        p.items.sort_by() { a, b =>
+            if a.app == b.app { a.title.cmp(b.title) } else { a.app.lower().cmp(b.app.lower()) }
+        }
+    }
+}
+
+priv fn picker_step(mut p: Picker, reverse: bool) {
+    let n = p.items.len()
+    if n == 0 { return }
+    p.selected = (p.selected + (if reverse { n - 1 } else { 1 })) % n
+}
+
+priv fn picker_start(mut p: Picker, mode: str, rows: Vec<Row>, reverse: bool) {
+    p.mode = mode.clone()
+    p.query = ""
+    p.fast = false
+    p.scope_pid = if mode == "app" && !rows.is_empty() { rows[0].pid } else { 0 }
+    picker_filter(mut p, rows)
+    if mode == "recent" || mode == "app" { picker_step(mut p, reverse) }
+}
+
+priv fn picker_edit(mut p: Picker, key: str, rows: Vec<Row>) {
+    if p.mode == "recent" || p.mode == "app" {
+        if !key.starts_with("type") { return }
+        p.mode = "filter"
+    }
+    if key == "clear" { p.query = "" }
+    if key == "backspace" && !p.query.is_empty() {
+        p.query = p.query[0..p.query.floor_char_boundary(p.query.len() - 1)].clone()
+    }
+    if key.starts_with("type") && p.query.len() < 100 { p.query.push(key[4..]) }
+    picker_filter(mut p, rows)
+    if p.mode == "filter" && p.query.is_empty() {
+        p.mode = if p.scope_pid != 0 { "app" } else { "recent" }
+        picker_step(mut p, false)
+    }
+}
+
+priv fn picker_remember(mut p: Picker) {
+    let q = p.query.trim().lower()
+    if q.is_empty() || p.selected >= p.items.len() { return }
+    let count: u64 = 0
+    for _ in q.chars() {
+        count += 1
+        if count > 3 { return }
+    }
+    let row = p.items[p.selected]
+    p.aliases.insert(q, Alias { pid: row.pid, title: row.title.clone() })
+}

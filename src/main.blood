@@ -1,0 +1,139 @@
+namespace vena
+
+priv fn menu_action(tag: u64, mut settings: Settings) needs { Kit, HostUI } {
+    if tag == 10 { toggle_login() }
+    if tag == 2 { access_settings() }
+    if tag == 3 {
+        settings.option = !settings.option
+        save("Modifier", if settings.option { "Option" } else { "Command" })
+    }
+    if tag == 4 {
+        settings.fast = !settings.fast
+        save("FastSearch", if settings.fast { "On" } else { "Off" })
+    }
+    if tag >= 5 && tag <= 7 {
+        settings.side = if tag == 5 { "left" } else if tag == 6 { "right" } else { "off" }
+        save("Sidebar", settings.side)
+    }
+    if tag == 8 { settings.paused = !settings.paused }
+}
+
+priv fn diagnose() -> u8 needs { Kit, AX, std.sys.Stdio } {
+    let start = millis()
+    let rows = scan()
+    defer dispose(rows)
+    let windows: u64 = 0
+    for r in rows { if r.window != 0 { windows += 1 } }
+    std.sys.Stdio.eprintln("Accessibility ${trusted()} · Contexts running ${contexts_running()} · ${rows.len()} entries · $windows windows · ${millis() - start} ms")
+    if rows.is_empty() { 1 } else { 0 }
+}
+
+priv fn run(app: u64, preview: bool)
+    needs { Kit, HostUI, AX, Keys, UI, std.Unsafe }
+{
+    let settings = preferences()
+    let (status, target) = status_item()
+    let conflict = contexts_running()
+    let allowed = trusted()
+    let tap: u64 = 0
+    let online = false
+    let check_at: u64 = 0
+    let session = Session {}
+    defer dispose(session.catalog)
+    let mode = ns("kCFRunLoopDefaultMode")
+    let date = Obj { raw: Kit.cls(c"NSDate") }
+    update_menu(status, target, settings, conflict, false, allowed)
+    let _ = msg(app, c"finishLaunching")
+    if !preview && !allowed && preference("Welcome") != "Seen" {
+        save("Welcome", "Seen")
+        welcome(app, conflict)
+    }
+    // Build the reusable controls before installing the tap. A fast chord
+    // should only need a focus request, even on the first use.
+    if !conflict || preview {
+        let cold = Kit.pool()
+        refresh(mut session)
+        session.panel = layout(0, session.catalog, 0, "recent", "", false)
+        Kit.drain(cold)
+    }
+    let until = millis() + 5000
+    if preview { begin(mut session, "search", false); draw(mut session) }
+    while true {
+        let pool = Kit.pool()
+        defer Kit.drain(pool)
+        let now = millis()
+        if preview && now >= until { break }
+        let tag = choice(target)
+        if tag == 9 { break }
+        if tag > 0 {
+            dismiss(mut session)
+            menu_action(tag, mut settings)
+            if tag == 1 { begin(mut session, if online && !conflict && !settings.paused { "search" } else { "browse" }, false) }
+        }
+        if now >= check_at || tag > 0 {
+            let old = conflict
+            let access = allowed
+            allowed = trusted()
+            conflict = contexts_running()
+            let paused = preview || conflict || settings.paused || !allowed
+            if access != allowed || old != conflict {
+                dismiss(mut session)
+                session.scanned = 0
+            }
+            if !paused && tap == 0 {
+                if session.panel == 0 {
+                    refresh(mut session)
+                    session.panel = layout(0, session.catalog, 0, "recent", "", false)
+                }
+                tap = listen()
+            }
+            let available = tap != 0 && allowed
+            if tag > 0 || check_at == 0 || old != conflict || access != allowed || online != available {
+                online = available
+                update_menu(status, target, settings, conflict, online, allowed)
+                if tap != 0 {
+                    configure(tap, session.picker.mode, settings.option, paused)
+                    fast_search(tap, settings.fast)
+                }
+            }
+            check_at = now + 1500
+        }
+        let idle = session.picker.mode.is_empty()
+        let paused = settings.paused || conflict || preview
+        if idle && !paused && online { idle_tick(mut session, settings.side) }
+        if tap != 0 {
+            while true {
+                let key = read_key(tap)
+                if key.is_empty() { break }
+                if !paused && online { command(mut session, key) }
+            }
+            // Backspace can enter and leave filtering within one event batch.
+            configure(tap, session.picker.mode, settings.option, paused || !online)
+        }
+        draw(mut session)
+        let wait = if !session.picker.mode.is_empty() { 0.015 } else if paused || !online { 0.25 } else if settings.side == "off" { 0.25 } else { 0.065 }
+        let event = HostUI.next(Obj { raw: app }, std.u64.MAX, HostUI.after(date, wait), mode, true)
+        let consumed = mouse(mut session, event)
+        if event != 0 && !consumed { let _ = msg1(app, c"sendEvent:", event) }
+        if preview && session.picker.mode.is_empty() { break }
+    }
+    dismiss(mut session)
+    let _ = msg1(msg(Kit.cls(c"NSStatusBar"), c"systemStatusBar"), c"removeStatusItem:", status)
+    Kit.release(status)
+    Kit.release(target)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.Unsafe } {
+        provide { Kit, HostUI, AX, UI, Keys } {
+            let pool = Kit.pool()
+            defer Kit.drain(pool)
+            let args = std.os.args()
+            let app = msg(Kit.cls(c"NSApplication"), c"sharedApplication")
+            let _ = msg1(app, c"setActivationPolicy:", 1)
+            if args.contains("--diagnose") { return diagnose() }
+            run(app, args.contains("--preview"))
+        }
+    }
+    0
+}

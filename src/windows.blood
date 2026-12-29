@@ -1,0 +1,253 @@
+namespace vena
+
+// NSRunningApplication handles belong to AppKit. A window, if present, is
+// an AXUIElement and must be compared by CFEqual, not its address or title.
+priv extern service AX {
+    fn allowed() -> u8 = "AXIsProcessTrusted"
+    fn system() -> u64 = "AXUIElementCreateSystemWide"
+    fn application(pid: i32) -> u64 = "AXUIElementCreateApplication"
+    fn timeout(element: u64, seconds: f32) -> i32 = "AXUIElementSetMessagingTimeout"
+    fn attribute(element: u64, name: u64, @ptr mut result: [u64]) -> i32 = "AXUIElementCopyAttributeValue"
+    fn attributes(element: u64, names: u64, options: u32, @ptr mut result: [u64]) -> i32 = "AXUIElementCopyMultipleAttributeValues"
+    fn set(element: u64, name: u64, value: u64) -> i32 = "AXUIElementSetAttributeValue"
+    fn act(element: u64, action: u64) -> i32 = "AXUIElementPerformAction"
+    fn value_type() -> u64 = "AXValueGetTypeID"
+    fn value(v: u64, kind: u32, mut p: Point) -> u8 = "AXValueGetValue"
+    fn release(o: u64) = "CFRelease"
+    fn retain(o: u64) -> u64 = "CFRetain"
+    fn equal(a: u64, b: u64) -> u8 = "CFEqual"
+    fn kind(o: u64) -> u64 = "CFGetTypeID"
+    fn str_type() -> u64 = "CFStringGetTypeID"
+    fn bool_type() -> u64 = "CFBooleanGetTypeID"
+    fn list(options: u32, relative: u32) -> u64 = "CGWindowListCopyWindowInfo"
+    fn rect(dict: u64, mut bounds: Rect) -> u8 = "CGRectMakeWithDictionaryRepresentation"
+    @objc("processIdentifier") fn pid(app: Obj) -> i32
+    @objc("activateWithOptions:") fn activate(app: Obj, options: u64) -> bool
+    @objc("numberWithBool:") fn boolean(c: Obj, value: bool) -> u64
+}
+
+priv fn trusted() -> bool needs { AX } { AX.allowed() != 0 }
+
+priv fn workspace() -> u64 needs { Kit } {
+    msg(Kit.cls(c"NSWorkspace"), c"sharedWorkspace")
+}
+
+priv fn front_pid() -> i32 needs { Kit, AX } {
+    let owner = msg(workspace(), c"frontmostApplication")
+    if owner == 0 { 0 } else { AX.pid(Obj { raw: owner }) }
+}
+
+// Only use public window server metadata. No screenshots or title access
+// through CoreGraphics. AX supplies the actual titles when available.
+@derive(Copy) priv struct Visible {
+    priv pid: i32
+    priv bounds: Rect
+}
+
+priv fn z_order() -> Vec<Visible> needs { Kit, AX } {
+    let order: Vec<Visible> = []
+    let windows = AX.list(17, 0) // on-screen only, excluding desktop
+    if windows == 0 { return order }
+    defer AX.release(windows)
+    let layer = ns("kCGWindowLayer")
+    let pid_key = ns("kCGWindowOwnerPID")
+    let bounds_key = ns("kCGWindowBounds")
+    for i in 0..msg(windows, c"count") {
+        let entry = msg1(windows, c"objectAtIndex:", i)
+        if msg(msg1(entry, c"objectForKey:", layer), c"integerValue") != 0 { continue }
+        let pid = msg(msg1(entry, c"objectForKey:", pid_key), c"integerValue").to_i32()
+        let dict = msg1(entry, c"objectForKey:", bounds_key)
+        let bounds = Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        if dict != 0 && AX.rect(dict, mut bounds) != 0 && bounds.w > 1.0 && bounds.h > 1.0 {
+            order.push(Visible { pid, bounds })
+        }
+    }
+    order
+}
+
+// AXWindows enumeration and each window's fields use one message apiece.
+// A stalled app must not hold up every other app for the default AX timeout.
+priv fn ax_copy(element: u64, name: str) -> u64 needs { Kit, AX } {
+    if element == 0 { return 0 }
+    let out: [u64; 1] = [0]
+    if AX.attribute(element, ns(name), mut out) == 0 { out[0] } else { 0 }
+}
+
+priv fn field(values: u64, index: u64, kind: u64) -> u64 needs { Kit, AX } {
+    // Unsupported attributes are AXValue errors or CFNull, not nil.
+    let o = msg1(values, c"objectAtIndex:", index)
+    if o != 0 && AX.kind(o) == kind { o } else { 0 }
+}
+
+priv fn position(values: u64) -> Option<Rect> needs { Kit, AX } {
+    let origin = field(values, 3, AX.value_type())
+    let size = field(values, 4, AX.value_type())
+    let p = Point { x: 0.0, y: 0.0 }
+    let s = Point { x: 0.0, y: 0.0 }
+    if origin != 0 && size != 0 && AX.value(origin, 1, mut p) != 0 && AX.value(size, 2, mut s) != 0 {
+        return .Some(Rect { x: p.x, y: p.y, w: s.x, h: s.y })
+    }
+    .None
+}
+
+// AppKit and WindowServer may round to a different side of a point.
+// Matching is only an ordering hint, never how Vena identifies the target.
+priv fn z_rank(order: Vec<Visible>, pid: i32, bounds: Option<Rect>) -> u64 {
+    for i in 0..order.len() {
+        if order[i].pid != pid { continue }
+        if bounds is .Some(b) {
+            let r = order[i].bounds
+            if (b.x - r.x).abs() > 1.0 || (b.y - r.y).abs() > 1.0 ||
+               (b.w - r.w).abs() > 1.0 || (b.h - r.h).abs() > 1.0 { continue }
+        }
+        return i + 1
+    }
+    order.len() + 1
+}
+
+priv fn app_windows(base: Row, front: bool, names: u64, order: Vec<Visible>, mut found: Vec<(u64, Row)>) needs { Kit, AX } {
+    let app = AX.application(base.pid)
+    if app == 0 { return }
+    defer AX.release(app)
+    let windows = ax_copy(app, "AXWindows")
+    if windows == 0 { return }
+    defer AX.release(windows)
+    let current = if front { ax_copy(app, "AXFocusedWindow") } else { 0 }
+    defer { if current != 0 { AX.release(current) } }
+    let start = found.len()
+    for i in 0..msg(windows, c"count") {
+        let window = msg1(windows, c"objectAtIndex:", i)
+        let out: [u64; 1] = [0]
+        let result = AX.attributes(window, names, 0, mut out)
+        if result == -25204 { break } // kAXErrorCannotComplete, e.g. an app hung during the scan
+        if result != 0 || out[0] == 0 { continue }
+        let values = out[0]
+        defer AX.release(values)
+        if msg(values, c"count") != 5 { continue }
+        let role = text(field(values, 2, AX.str_type()))
+        if role == "AXFloatingWindow" || role == "AXSystemFloatingWindow" { continue }
+        let bounds = position(values)
+        if bounds is .Some(b) && (b.w < 2.0 || b.h < 2.0) { continue }
+        let row = base.clone()
+        row.title = text(field(values, 0, AX.str_type()))
+        row.minimized = msg(field(values, 1, AX.bool_type()), c"boolValue") & 255 != 0
+        row.owner = Kit.retain(base.owner)
+        row.window = AX.retain(window)
+        let active = front && (if current == 0 { found.len() == start } else { AX.equal(current, window) != 0 })
+        let rank = if active { 0 } else if row.minimized || row.hidden { order.len() + 2 } else { z_rank(order, row.pid, bounds) }
+        found.push((rank, row))
+    }
+}
+
+priv fn scan() -> Vec<Row> needs { Kit, AX } {
+    let order = z_order()
+    let front = front_pid()
+    let use_ax = trusted()
+    let names = msg(Kit.cls(c"NSMutableArray"), c"array")
+    if use_ax {
+        let system = AX.system()
+        if system != 0 {
+            let _ = AX.timeout(system, 0.06)
+            AX.release(system)
+        }
+        for name in ["AXTitle", "AXMinimized", "AXSubrole", "AXPosition", "AXSize"] {
+            let _ = msg1(names, c"addObject:", ns(name))
+        }
+    }
+    let apps = msg(workspace(), c"runningApplications")
+    let me = AX.pid(Obj { raw: msg(Kit.cls(c"NSRunningApplication"), c"currentApplication") })
+    let found: Vec<(u64, Row)> = []
+    for i in 0..msg(apps, c"count") {
+        let owner = msg1(apps, c"objectAtIndex:", i)
+        if msg(owner, c"activationPolicy") != 0 || msg(owner, c"isTerminated") & 255 != 0 { continue }
+        let pid = AX.pid(Obj { raw: owner })
+        if pid <= 0 || pid == me { continue }
+        let app = text(msg(owner, c"localizedName"))
+        let hidden = msg(owner, c"isHidden") & 255 != 0
+        let base = Row { app, title: "", pid, owner, window: 0, hidden, minimized: false }
+        let start = found.len()
+        if use_ax { app_windows(base, pid == front, names, order, mut found) }
+        if found.len() == start {
+            base.owner = Kit.retain(owner)
+            found.push((if pid == front { 0 } else { z_rank(order, pid, .None) }, base))
+        }
+    }
+    found.sort_by { a, b => a.0.cmp(b.0) }
+    let rows: Vec<Row> = []
+    for entry in found { rows.push(entry.1.clone()) }
+    rows
+}
+
+priv fn dispose(rows: Vec<Row>) needs { Kit, AX } {
+    for row in rows {
+        if row.window != 0 { AX.release(row.window) }
+        Kit.release(row.owner)
+    }
+}
+
+priv fn same_window(a: Row, b: Row) -> bool needs { AX } {
+    a.pid == b.pid && (a.window == b.window || (a.window != 0 && b.window != 0 && AX.equal(a.window, b.window) != 0))
+}
+
+// Sample once per tick, regardless of how many windows the active app owns.
+// Keep the previous ordering when a new window has yet to appear in a scan.
+priv fn front_index(rows: Vec<Row>) -> u64 needs { Kit, AX } {
+    let pid = front_pid()
+    if pid <= 0 { return rows.len() }
+    let first = rows.len()
+    for i in 0..rows.len() {
+        if rows[i].pid == pid { first = i; break }
+    }
+    if first == rows.len() || rows[first].window == 0 { return first }
+    let app = AX.application(pid)
+    if app == 0 { return rows.len() }
+    defer AX.release(app)
+    let current = ax_copy(app, "AXFocusedWindow")
+    if current == 0 { return rows.len() }
+    defer AX.release(current)
+    for i in first..rows.len() {
+        if rows[i].pid == pid && rows[i].window != 0 && AX.equal(current, rows[i].window) != 0 { return i }
+    }
+    rows.len()
+}
+
+priv fn ax_flag(window: u64, name: str, value: bool) -> bool needs { Kit, AX } {
+    let flag = AX.boolean(Obj { raw: Kit.cls(c"NSNumber") }, value)
+    AX.set(window, ns(name), flag) == 0
+}
+
+// These calls report acceptance of the request. The target may respond
+// asynchronously or ask its user about unsaved work. Never force a quit.
+priv fn perform(row: Row, action: str) -> bool needs { Kit, AX } {
+    if row.owner == 0 || msg(row.owner, c"isTerminated") & 255 != 0 { return false }
+    if action == "hide" {
+        if msg(row.owner, c"hide") & 255 != 0 { return true }
+        if !trusted() { return false }
+        let app = AX.application(row.pid)
+        if app == 0 { return false }
+        defer AX.release(app)
+        return ax_flag(app, "AXHidden", true)
+    }
+    if action == "quit" { return msg(row.owner, c"terminate") & 255 != 0 }
+    let w = row.window
+    if action == "focus" {
+        if msg(row.owner, c"isHidden") & 255 != 0 { let _ = msg(row.owner, c"unhide") }
+        if w != 0 && row.minimized { let _ = ax_flag(w, "AXMinimized", false) }
+        // Make this the app's main window before activation, then bring just
+        // that window to the front. Some apps only implement one of the two.
+        let main_set = w != 0 && ax_flag(w, "AXMain", true)
+        let activated = AX.activate(Obj { raw: row.owner }, 0)
+        if w == 0 { return activated }
+        let raised = AX.act(w, ns("AXRaise")) == 0
+        return raised || (main_set && activated)
+    }
+    if w == 0 { return false }
+    if action == "minimize" { return ax_flag(w, "AXMinimized", true) }
+    if action == "close" {
+        let button = ax_copy(w, "AXCloseButton")
+        if button == 0 { return false }
+        defer AX.release(button)
+        return AX.act(button, ns("AXPress")) == 0
+    }
+    false
+}

@@ -1,0 +1,37 @@
+namespace vena
+
+@derive(Copy) @repr(transparent) priv struct Obj { priv raw: u64 }
+@derive(Copy) @repr(C) priv struct Rect { priv x: f64, priv y: f64, priv w: f64, priv h: f64 }
+@derive(Copy) @repr(C) priv struct Point { priv x: f64, priv y: f64 }
+@derive(Copy) @repr(C) priv struct Range { priv at: u64, priv len: u64 }
+
+priv extern service Kit {
+    fn cls(name: std.ffi.CStr) -> u64 = "objc_getClass"
+    fn sel(name: std.ffi.CStr) -> u64 = "sel_registerName"
+    fn pool() -> u64 = "objc_autoreleasePoolPush"
+    fn drain(p: u64) = "objc_autoreleasePoolPop"
+    fn retain(o: u64) -> u64 = "objc_retain"
+    fn release(o: u64) = "objc_release"
+    fn auto(o: u64) -> u64 = "objc_autorelease"
+    fn string(maker: u64, bytes: [u8], encoding: u32, marked: bool) -> u64 = "CFStringCreateWithBytes"
+    fn copy_bytes(d: u64, move r: Range, @ptr mut into: [u8]) = "CFDataGetBytes"
+    @objc("dataUsingEncoding:allowLossyConversion:") fn encoded(s: Obj, encoding: u64, lossy: bool) -> u64
+    @objc("length") fn length(d: Obj) -> u64
+    @objc("frame") fn frame(o: Obj) -> Rect
+    @c_symbol("objc_msgSend") fn send() -> std.ffi.Ptr<u8>
+    @indirect fn zero(f: u64, o: u64, s: u64) -> u64
+    @indirect fn one(f: u64, o: u64, s: u64, a: u64) -> u64
+    @indirect fn two(f: u64, o: u64, s: u64, a: u64, b: u64) -> u64
+}
+priv fn msg(o: u64, s: std.ffi.CStr) -> u64 needs { Kit } { Kit.zero(Kit.send().raw(), o, Kit.sel(s)) }
+priv fn msg1(o: u64, s: std.ffi.CStr, a: u64) -> u64 needs { Kit } { Kit.one(Kit.send().raw(), o, Kit.sel(s), a) }
+priv fn msg2(o: u64, s: std.ffi.CStr, a: u64, b: u64) -> u64 needs { Kit } { Kit.two(Kit.send().raw(), o, Kit.sel(s), a, b) }
+priv fn ns(s: str) -> u64 needs { Kit } { Kit.auto(Kit.string(0, s, 0x0800_0100, false)) }
+priv fn text(o: u64) -> str needs { Kit } {
+    if o == 0 { return "" }
+    let data = Kit.encoded(Obj { raw: o }, 4, true)
+    let n = Kit.length(Obj { raw: data })
+    let out: Vec<u8> = Vec.filled(n, 0u8)
+    if n > 0 { Kit.copy_bytes(data, Range { at: 0, len: n }, mut out) }
+    std.text.from_utf8_lossy(out)
+}

@@ -1,0 +1,146 @@
+namespace vena
+
+priv extern service HostUI {
+    fn request(options: u64) -> u8 = "AXIsProcessTrustedWithOptions"
+    @objc("numberWithBool:") fn flag(c: Obj, value: bool) -> u64
+    fn subclass(parent: u64, name: std.ffi.CStr, extra: u64) -> u64 = "objc_allocateClassPair"
+    fn register(c: u64) = "objc_registerClassPair"
+    fn add(c: u64, selector: u64, f: std.ffi.CFn<fn(u64, u64, u64) -> ()>, types: std.ffi.CStr) -> u8 = "class_addMethod"
+    @c_symbol("vena_menu") fn handler() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>
+    @objc("statusItemWithLength:") fn status(bar: Obj, w: f64) -> u64
+    @objc("addItemWithTitle:action:keyEquivalent:") fn item(menu: Obj, name: u64, action: u64, key: u64) -> u64
+    @objc("nextEventMatchingMask:untilDate:inMode:dequeue:") fn next(app: Obj, mask: u64, date: u64, mode: u64, take: bool) -> u64
+    @objc("dateWithTimeIntervalSinceNow:") fn after(c: Obj, interval: f64) -> u64
+    @objc("scrollingDeltaY") fn delta(e: Obj) -> f64
+    fn set(o: u64, key: u64, value: u64, kind: u64) = "objc_setAssociatedObject"
+    fn get(o: u64, key: u64) -> u64 = "objc_getAssociatedObject"
+}
+
+priv struct Settings {
+    priv option: bool = false
+    priv fast: bool = false
+    priv side: str = "right"
+    priv paused: bool = false
+}
+
+priv fn defaults() -> u64 needs { Kit } { msg(Kit.cls(c"NSUserDefaults"), c"standardUserDefaults") }
+priv fn preference(key: str) -> str needs { Kit } { text(msg1(defaults(), c"stringForKey:", ns(key))) }
+priv fn save(key: str, value: str) needs { Kit } { let _ = msg2(defaults(), c"setObject:forKey:", ns(value), ns(key)) }
+priv fn preferences() -> Settings needs { Kit } {
+    let side = preference("Sidebar")
+    Settings {
+        option: preference("Modifier") == "Option",
+        fast: preference("FastSearch") == "On",
+        side: if side == "off" || side == "left" { side.clone() } else { "right" },
+    }
+}
+
+priv fn contexts_running() -> bool needs { Kit } {
+    msg(msg1(Kit.cls(c"NSRunningApplication"), c"runningApplicationsWithBundleIdentifier:", ns("com.contextsformac.Contexts")), c"count") > 0
+}
+
+priv fn access_settings() needs { Kit, HostUI } {
+    // Register this signed bundle in TCC on explicit user request.
+    let yes = HostUI.flag(Obj { raw: Kit.cls(c"NSNumber") }, true)
+    let options = msg2(Kit.cls(c"NSDictionary"), c"dictionaryWithObject:forKey:", yes, ns("AXTrustedCheckOptionPrompt"))
+    let _ = HostUI.request(options)
+    let url = msg1(Kit.cls(c"NSURL"), c"URLWithString:", ns("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"))
+    let _ = msg1(msg(Kit.cls(c"NSWorkspace"), c"sharedWorkspace"), c"openURL:", url)
+}
+
+priv fn welcome(app: u64, conflict: bool) needs { Kit, HostUI } {
+    let _ = msg1(app, c"activateIgnoringOtherApps:", 1)
+    let alert = Kit.auto(msg(Kit.cls(c"NSAlert"), c"new"))
+    let note = if conflict { " Vena will leave your shortcuts alone until you quit Contexts." } else { "" }
+    let _ = msg1(alert, c"setMessageText:", ns("Switch windows with Vena"))
+    let _ = msg1(alert, c"setInformativeText:", ns("Allow Vena in Privacy & Security → Accessibility to switch individual windows with ⌘Tab, cycle this app with ⌘`, or search with ⌃Space.$note\n\nWithout access, use the menu bar icon to browse apps."))
+    let _ = msg1(alert, c"addButtonWithTitle:", ns("Open Accessibility Settings"))
+    let _ = msg1(alert, c"addButtonWithTitle:", ns("Later"))
+    if msg(alert, c"runModal") == 1000 { access_settings() }
+}
+
+@c_fn("vena_menu")
+pub fn menu_pick(target: u64, _selector: u64, item: u64) {
+    provide { std.Unsafe } {
+        provide { HostUI, Kit } { HostUI.set(target, Kit.sel(c"venaChoice"), item, 1) }
+    }
+}
+
+priv fn choice(target: u64) -> u64 needs { Kit, HostUI } {
+    let key = Kit.sel(c"venaChoice")
+    let item = HostUI.get(target, key)
+    if item == 0 { return 0 }
+    let tag = msg(item, c"tag")
+    HostUI.set(target, key, 0, 1)
+    tag
+}
+
+priv fn status_item() -> (u64, u64) needs { Kit, HostUI } {
+    let cls = HostUI.subclass(Kit.cls(c"NSObject"), c"VenaMenuTarget", 0)
+    let _ = HostUI.add(cls, Kit.sel(c"choose:"), HostUI.handler(), c"v@:@")
+    HostUI.register(cls)
+    let target = msg(cls, c"new")
+    let bar = msg(Kit.cls(c"NSStatusBar"), c"systemStatusBar")
+    let status = Kit.retain(HostUI.status(Obj { raw: bar }, -2.0))
+    let button = msg(status, c"button")
+    let icon = msg2(Kit.cls(c"NSImage"), c"imageWithSystemSymbolName:accessibilityDescription:", ns("rectangle.on.rectangle"), ns("Vena"))
+    let _ = msg1(button, c"setImage:", icon)
+    let _ = msg1(button, c"setToolTip:", ns("Vena"))
+    (status, target)
+}
+
+priv fn entry(menu: u64, target: u64, label: str, tag: u64, checked: bool) needs { Kit, HostUI } {
+    let action = if tag == 0 { 0 } else { Kit.sel(c"choose:") }
+    let item = HostUI.item(Obj { raw: menu }, ns(label), action, ns(""))
+    let _ = msg1(item, c"setTag:", tag)
+    if tag != 0 { let _ = msg1(item, c"setTarget:", target) }
+    if checked { let _ = msg1(item, c"setState:", 1) }
+}
+
+priv fn divider(menu: u64) needs { Kit } {
+    let _ = msg1(menu, c"addItem:", msg(Kit.cls(c"NSMenuItem"), c"separatorItem"))
+}
+
+priv fn update_menu(status: u64, target: u64, s: Settings, conflict: bool, online: bool, allowed: bool) needs { Kit, HostUI } {
+    let menu = Kit.auto(msg(Kit.cls(c"NSMenu"), c"new"))
+    let key = if s.option { "⌥" } else { "⌘" }
+    if conflict { entry(menu, target, "Shortcuts paused while Contexts is open", 0, false) }
+    if !allowed { entry(menu, target, "Allow Accessibility Access…", 2, false) }
+    else if !online && !conflict && !s.paused { entry(menu, target, "Waiting for keyboard access…", 0, false) }
+    if online && !conflict && !s.paused {
+        entry(menu, target, "Switch  ${key}Tab    •    Same app  $key`", 0, false)
+        entry(menu, target, "Search Windows    ⌃Space", 1, false)
+    } else {
+        entry(menu, target, "Show List", 1, false)
+    }
+    divider(menu)
+    entry(menu, target, "Use Option Instead of Command", 3, s.option)
+    entry(menu, target, "Fast Search with Fn", 4, s.fast)
+    divider(menu)
+    entry(menu, target, "Sidebar", 0, false)
+    entry(menu, target, "Left Edge", 5, s.side == "left")
+    entry(menu, target, "Right Edge", 6, s.side == "right")
+    entry(menu, target, "Off", 7, s.side == "off")
+    divider(menu)
+    let login = msg(login_service(), c"status")
+    entry(menu, target, if login == 2 { "Approve in Login Items…" } else { "Open at Login" }, 10, login == 1)
+    entry(menu, target, if s.paused { "Resume Vena" } else { "Pause Vena" }, 8, false)
+    entry(menu, target, "Quit Vena", 9, false)
+    let _ = msg1(status, c"setMenu:", menu)
+}
+
+priv fn login_service() -> u64 needs { Kit } { msg(Kit.cls(c"SMAppService"), c"mainAppService") }
+
+priv fn toggle_login() needs { Kit } {
+    let service = login_service()
+    let state = msg(service, c"status")
+    if state == 2 {
+        let _ = msg(Kit.cls(c"SMAppService"), c"openSystemSettingsLoginItems")
+        return
+    }
+    let ok = if state == 1 { msg1(service, c"unregisterAndReturnError:", 0) }
+        else { msg1(service, c"registerAndReturnError:", 0) }
+    if ok & 255 == 0 || msg(service, c"status") == 2 {
+        let _ = msg(Kit.cls(c"SMAppService"), c"openSystemSettingsLoginItems")
+    }
+}

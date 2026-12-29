@@ -1,0 +1,212 @@
+namespace vena
+
+/// The catalog owns the native references. A picker only borrows a frozen
+/// selection of them, so focus changes cannot reorder a list under a finger.
+priv struct Session {
+    priv catalog: Vec<Row> = []
+    priv picker: Picker = Picker {}
+    priv panel: u64 = 0
+    priv visible: bool = false
+    priv acted: bool = false
+    priv dirty: bool = false
+    priv reveal: u64 = 0
+    priv sampled: u64 = 0
+    priv scanned: u64 = 0
+    priv pointer: Point = Point { x: 0.0, y: 0.0 }
+    priv entered: u64 = 0
+    priv outside: u64 = 0
+    priv suppressed: bool = false
+    priv buttons: u64 = 0
+    priv scroll: f64 = 0.0
+}
+
+priv fn millis() -> u64 { std.perf.now_ns() / 1000000 }
+
+priv fn promote(mut rows: Vec<Row>, index: u64) {
+    if index >= rows.len() || index == 0 { return }
+    let item = rows[index].clone()
+    let i = index
+    while i > 0 {
+        rows[i] = rows[i - 1].clone()
+        i -= 1
+    }
+    rows[0] = item
+}
+
+priv fn refresh(mut s: Session) needs { Kit, AX } {
+    let fresh = scan()
+    let order: Vec<(u64, u64)> = []
+    for i in 0..fresh.len() {
+        let rank = s.catalog.len() + i + 1
+        if i == 0 { rank = 0 }
+        else {
+            for j in 0..s.catalog.len() {
+                if same_window(fresh[i], s.catalog[j]) { rank = j + 1; break }
+            }
+        }
+        order.push((rank, i))
+    }
+    order.sort_by { a, b => a.0.cmp(b.0) }
+    s.picker.items.clear()
+    dispose(s.catalog)
+    s.catalog.clear()
+    for pair in order { s.catalog.push(fresh[pair.1].clone()) }
+    s.scanned = millis()
+}
+
+priv fn dismiss(mut s: Session) needs { Kit } {
+    if s.visible { let _ = msg1(s.panel, c"orderOut:", 0) }
+    s.suppressed = sidebar(s.picker.mode)
+    s.picker.mode = ""
+    s.picker.query = ""
+    s.picker.items.clear()
+    s.visible = false
+    s.dirty = false
+    s.entered = 0
+    s.outside = 0
+    s.scroll = 0.0
+}
+
+priv fn begin(mut s: Session, mode: str, reverse: bool) needs { Kit, AX, UI } {
+    let now = millis()
+    if s.picker.mode.is_empty() {
+        if now > s.scanned + 900 || s.catalog.is_empty() || front_pid() != s.catalog[0].pid {
+            refresh(mut s)
+        } else {
+            let index = front_index(s.catalog)
+            if index == s.catalog.len() { refresh(mut s) } else { promote(mut s.catalog, index) }
+        }
+    }
+    s.acted = false
+    picker_start(mut s.picker, mode, s.catalog, reverse)
+    s.pointer = pointer()
+    s.dirty = true
+    s.reveal = if mode == "recent" || mode == "app" { now + 105 } else { now }
+}
+
+priv fn choose(mut s: Session) needs { Kit, AX } {
+    let index = s.picker.selected
+    if index >= s.picker.items.len() { dismiss(mut s); return }
+    let row = s.picker.items[index].clone()
+    let accepted = perform(row, "focus")
+    if accepted { picker_remember(mut s.picker) }
+    dismiss(mut s)
+    if accepted {
+        for i in 0..s.catalog.len() {
+            if same_window(row, s.catalog[i]) { promote(mut s.catalog, i); break }
+        }
+    } else {
+        s.scanned = 0
+    }
+}
+
+priv fn command(mut s: Session, key: str) needs { Kit, AX, UI } {
+    let idle = s.picker.mode.is_empty() || sidebar(s.picker.mode)
+    if key == "cancel" { dismiss(mut s); return }
+    if key == "search" || key == "fast" {
+        if key == "search" && s.picker.mode == "search" { dismiss(mut s); return }
+        begin(mut s, "search", false)
+        s.picker.fast = key == "fast"
+        return
+    }
+    if idle {
+        if key == "next" || key == "prev" { begin(mut s, "recent", key == "prev") }
+        if key == "app" || key == "apprev" { begin(mut s, "app", key == "apprev") }
+        return
+    }
+    if key == "commit" {
+        if s.picker.mode == "search" && !s.picker.fast { return }
+        // A release after a window action must not restore the window
+        // we just minimized or activate an unrelated replacement row.
+        if s.acted { dismiss(mut s) } else { choose(mut s) }
+        return
+    }
+    if key == "accept" { choose(mut s); return }
+    if key.starts_with("pick") {
+        let n = std.num.parse_u64(key[4..]) ?? 0
+        if n > 0 && n <= s.picker.items.len() { s.picker.selected = n - 1; choose(mut s) } else { dismiss(mut s) }
+        return
+    }
+    if key == "next" || key == "prev" || key == "app" || key == "apprev" {
+        s.acted = false
+        picker_step(mut s.picker, key == "prev" || key == "apprev")
+    } else if key == "hide" || key == "quit" || key == "close" || key == "minimize" {
+        let i = s.picker.selected
+        if i >= s.picker.items.len() { return }
+        s.acted = true
+        if !perform(s.picker.items[i], key) { return }
+        refresh(mut s)
+        picker_filter(mut s.picker, s.catalog)
+        if !s.picker.items.is_empty() { s.picker.selected = std.num.min(i, s.picker.items.len() - 1) }
+    } else if key.starts_with("type") || key == "backspace" || key == "clear" {
+        s.acted = false
+        picker_edit(mut s.picker, key, s.catalog)
+    }
+    s.dirty = true
+    s.reveal = 0
+}
+
+priv fn draw(mut s: Session) needs { Kit, UI } {
+    if !s.dirty || millis() < s.reveal || s.picker.mode.is_empty() { return }
+    s.panel = present(s.panel, s.picker.items, s.picker.selected, s.picker.mode, s.picker.query)
+    s.visible = true
+    s.dirty = false
+}
+
+/// Return true for an event consumed here rather than by AppKit.
+priv fn mouse(mut s: Session, event: u64) -> bool needs { Kit, AX, UI, HostUI } {
+    if !s.visible { return false }
+    let i = hit(s.panel, s.picker.items.len(), s.picker.selected, s.picker.mode)
+    let kind = msg(event, c"type")
+    let buttons = msg(Kit.cls(c"NSEvent"), c"pressedMouseButtons")
+    let down = buttons != 0 && s.buttons == 0
+    s.buttons = buttons
+    if i == -1 && down { dismiss(mut s); return false }
+    if kind == 1 && msg(event, c"window") == s.panel {
+        if i >= 0 { s.picker.selected = i.to_u64(); choose(mut s) }
+        return true
+    }
+    if kind == 22 && msg(event, c"window") == s.panel {
+        let precise = msg(event, c"hasPreciseScrollingDeltas") & 255 != 0
+        s.scroll += HostUI.delta(Obj { raw: event })
+        if !precise || s.scroll.abs() >= 12.0 {
+            if s.scroll != 0.0 { s.acted = false; picker_step(mut s.picker, s.scroll > 0.0); s.dirty = true }
+            s.scroll = 0.0
+        }
+        return true
+    }
+    let pt = pointer()
+    if pt.x != s.pointer.x || pt.y != s.pointer.y {
+        s.pointer = pt
+        if i >= 0 && i.to_u64() != s.picker.selected {
+            s.acted = false
+            s.picker.selected = i.to_u64()
+            s.dirty = true
+        }
+    }
+    if sidebar(s.picker.mode) {
+        if i != -1 { s.outside = 0 }
+        else if s.outside == 0 { s.outside = millis() }
+        else if millis() > s.outside + 240 { dismiss(mut s) }
+    }
+    false
+}
+
+priv fn idle_tick(mut s: Session, side: str) needs { Kit, AX, UI } {
+    let now = millis()
+    if now >= s.sampled + 300 {
+        let index = front_index(s.catalog)
+        promote(mut s.catalog, index)
+        s.sampled = now
+    }
+    if side == "off" { return }
+    if edge() != side {
+        s.entered = 0
+        s.suppressed = false
+    } else if !s.suppressed {
+        if s.entered == 0 { s.entered = now }
+        if now >= s.entered + 160 && msg(Kit.cls(c"NSEvent"), c"pressedMouseButtons") == 0 {
+            begin(mut s, side, false)
+        }
+    }
+}

@@ -1,0 +1,349 @@
+/// The tap and its consumer both run on AppKit's main thread. The callback only
+/// classifies the event and enqueues a command. Window inspection happens later.
+namespace vena
+
+priv extern service Keys {
+    @objc("otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:")
+    fn wake_event(cls: Obj, kind: u64, move at: Point, flags: u64, time: f64, number: i64,
+        context: u64, subtype: i16, first: i64, second: i64) -> u64
+    @objc("postEvent:atStart:") fn post(app: Obj, event: u64, first: bool)
+    fn alloc(n: u64, size: u64) -> u64 = "calloc"
+    fn free(p: u64) = "free"
+    fn create(location: u32, placement: u32, options: u32, mask: u64,
+        callback: std.ffi.CFn<fn(u64, u32, u64, u64) -> u64>, data: u64) -> u64 = "CGEventTapCreate"
+    @c_symbol("vena_key_event") fn callback() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> u64>
+    fn enable(port: u64, on: bool) = "CGEventTapEnable"
+    fn flags(event: u64) -> u64 = "CGEventGetFlags"
+    fn field(event: u64, id: u32) -> i64 = "CGEventGetIntegerValueField"
+    @objc_class("NSEvent") fn event_class() -> Obj
+    @objc("eventWithCGEvent:") fn cocoa_event(cls: Obj, cg: u64) -> u64
+    @objc("charactersIgnoringModifiers") fn plain(event: Obj) -> u64
+    fn length(s: u64) -> i64 = "CFStringGetLength"
+    fn copy(s: u64, move r: Range, buffer: u64) = "CFStringGetCharacters"
+    fn unicode(event: u64, capacity: u64, count: u64, chars: u64) = "CGEventKeyboardGetUnicodeString"
+    fn string(allocator: u64, chars: u64, length: u64) -> u64 = "CFStringCreateWithCharacters"
+    fn source(allocator: u64, port: u64, order: i64) -> u64 = "CFMachPortCreateRunLoopSource"
+    fn main_loop() -> u64 = "CFRunLoopGetMain"
+    fn add(run_loop: u64, source: u64, mode: u64) = "CFRunLoopAddSource"
+    fn release(obj: u64) = "CFRelease"
+}
+
+// Layout of the process-lifetime callback context, in 64-bit words. Each slot
+// stores a command, UTF-16 length and at most 8 code units of search text.
+priv const PORT: u64 = 0
+priv const MODE: u64 = 1
+priv const MODIFIER: u64 = 2
+priv const PAUSED: u64 = 3
+priv const HEAD: u64 = 4
+priv const TAIL: u64 = 5
+priv const FN_ENABLED: u64 = 6
+priv const FN_HELD: u64 = 7
+priv const APPLICATION: u64 = 8
+priv const WAKE: u64 = 9
+priv const PRESSED: u64 = 10
+priv const QUEUE: u64 = PRESSED + 128
+priv const SLOTS: u64 = 64
+priv const STRIDE: u64 = 4
+
+priv const SHIFT: u64 = 0x20000
+priv const CONTROL: u64 = 0x40000
+priv const OPTION: u64 = 0x80000
+priv const FN: u64 = 0x800000
+priv const COMMAND: u64 = 0x100000
+
+priv const IDLE: u64 = 0
+priv const CYCLE: u64 = 1
+priv const SEARCH: u64 = 2
+priv const SIDEBAR: u64 = 3
+priv const APP_CYCLE: u64 = 4
+priv const FILTER: u64 = 5
+
+priv const PASS: u64 = 0
+priv const NEXT: u64 = 1
+priv const PREV: u64 = 2
+priv const APP: u64 = 3
+priv const APP_REV: u64 = 4
+priv const COMMIT: u64 = 5
+priv const TOGGLE: u64 = 6
+priv const ACCEPT: u64 = 7
+priv const CANCEL: u64 = 8
+priv const CLOSE: u64 = 9
+priv const MINIMIZE: u64 = 10
+priv const HIDE: u64 = 11
+priv const QUIT: u64 = 12
+priv const BACK: u64 = 13
+priv const CLEAR: u64 = 14
+priv const TYPE: u64 = 15
+priv const FAST: u64 = 16
+priv const PICK: u64 = 17
+
+priv fn shortcut(mode: u64, modifier: u64, code: u64, flags: u64) -> u64 {
+    let mods = flags & (CONTROL | OPTION | COMMAND)
+    let shift = flags & SHIFT != 0
+    if code == 49 && mods == CONTROL && !shift { return TOGGLE }
+    if mods == modifier {
+        if code == 48 { return if shift { PREV } else { NEXT } }
+        if code == 50 {
+            if mode == APP_CYCLE { return if shift { PREV } else { NEXT } }
+            if mode == CYCLE || mode == SEARCH || mode == FILTER { return PREV }
+            return if shift { APP_REV } else { APP }
+        }
+    }
+    if mode == IDLE { return PASS }
+    if code == 53 && (mods == 0 || mods == modifier) { return CANCEL }
+    if mode == SIDEBAR { return PASS }
+    if mods == 0 || mods == modifier {
+        if code == 36 || code == 76 { return ACCEPT }
+        if code == 125 || code == 124 { return NEXT }
+        if code == 126 || code == 123 { return PREV }
+        if mode == SEARCH && code == 48 { return if shift { PREV } else { NEXT } }
+    }
+    // While a modifier is held, every letter belongs to the query. In
+    // particular, typing "word" or "quick" must never close or quit an app.
+    let cycle = mode == CYCLE || mode == APP_CYCLE
+    if !shift && (mods == (OPTION | COMMAND) || (mode == SEARCH && mods == COMMAND)) {
+        if code == 13 { return CLOSE }
+        if code == 46 { return MINIMIZE }
+        if code == 4 { return HIDE }
+        if code == 12 { return QUIT }
+    }
+    if cycle && mods == modifier && !shift {
+        let digits: [u64; 9] = [18, 19, 20, 21, 23, 22, 26, 28, 25]
+        for i in 0..9 { if digits[i] == code { return PICK + i + 1 } }
+    }
+    if cycle || mode == FILTER {
+        if mods == modifier || mods == 0 {
+            if code == 51 { return if shift { CLEAR } else { BACK } }
+            return TYPE
+        }
+    }
+    if mode == SEARCH {
+        if mods == COMMAND && code == 51 { return CLEAR }
+        if mods == 0 || mods == OPTION {
+            if code == 51 { return BACK }
+            return TYPE
+        }
+    }
+    PASS
+}
+
+priv fn after_key(mode: u64, action: u64) -> u64 {
+    if action == TYPE && (mode == CYCLE || mode == APP_CYCLE) { return FILTER }
+    if action == FAST { return SEARCH }
+    if action == TOGGLE { return if mode == SEARCH { IDLE } else { SEARCH } }
+    if action == COMMIT || action == CANCEL || action == ACCEPT || action > PICK { return IDLE }
+    if action == APP || action == APP_REV { return APP_CYCLE }
+    if (action == NEXT || action == PREV) && (mode == IDLE || mode == SIDEBAR) { return CYCLE }
+    mode
+}
+
+priv fn enqueue(tap: u64, action: u64, event: u64) -> bool needs { Keys, std.Unsafe } {
+    let state = std.ffi.MutPtr.from_raw<u64>(tap)
+    let tail = state.read_at(TAIL)
+    let next = (tail + 1) % SLOTS
+    let head = state.read_at(HEAD)
+    if next == head { return false }
+    // Never strand the switcher on release after a long burst of repeats.
+    if (next + 1) % SLOTS == head && action != COMMIT && action != CANCEL { return false }
+    let slot = QUEUE + tail * STRIDE
+    if action == TYPE {
+        let chars = tap + (slot + 2) * 8
+        // Use the active keyboard layout without converting Option+letters
+        // into symbols. Ordinary search keeps the original Unicode text.
+        let mode = state.read_at(MODE)
+        if mode == CYCLE || mode == APP_CYCLE || mode == FILTER {
+            let e = Keys.cocoa_event(Keys.event_class(), event)
+            if e == 0 { return false }
+            let string = Keys.plain(Obj { raw: e })
+            if string == 0 { return false }
+            let size = Keys.length(string)
+            if size < 1 || size > 8 { return false }
+            Keys.copy(string, Range { at: 0, len: size.to_u64() }, chars)
+            state.write_at(slot + 1, size.to_u64())
+        } else {
+            Keys.unicode(event, 8, chars - 8, chars)
+        }
+        let count = state.read_at(slot + 1)
+        if count == 0 || count > 8 { return false }
+        let first = state.read_at(slot + 2) & 0xFFFF
+        if first < 32 || first == 127 || (first >= 0xF700 && first <= 0xF8FF) { return false }
+    }
+    state.write_at(slot, action)
+    state.write_at(TAIL, next)
+    // A quick chord can include the modifier release before the UI polls.
+    let mode = after_key(state.read_at(MODE), action)
+    state.write_at(MODE, mode)
+    if mode != SEARCH { state.write_at(FN_HELD, 0) }
+    true
+}
+
+/// Only start on a text key. Fn also marks arrow keys, forward delete,
+/// function keys and macOS shortcuts such as Fn-E and Fn-F.
+priv fn starts_fast(code: u64, flags: u64) -> bool {
+    if flags & (FN | CONTROL | COMMAND | OPTION) != FN || code > 47 || code == 36 { return false }
+    let reserved: [u64; 9] = [0, 2, 3, 4, 8, 12, 14, 45, 47]
+    for key in reserved { if code == key { return false } }
+    true
+}
+
+priv fn filter_key(kind: u32, event: u64, tap: u64) -> u64 needs { Keys, std.Unsafe } {
+    let state = std.ffi.MutPtr.from_raw<u64>(tap)
+    if kind == 0xFFFF_FFFE || kind == 0xFFFF_FFFF {
+        if state.read_at(MODE) != IDLE { let _ = enqueue(tap, CANCEL, 0) }
+        Keys.enable(state.read_at(PORT), true)
+        return event
+    }
+    let mode = state.read_at(MODE)
+    let modifier = state.read_at(MODIFIER)
+    if kind == 12 {
+        // Search can span many flag changes. Commit only on release of
+        // the switch key, and wait for both sides of that key to be up.
+        let flags = Keys.flags(event)
+        let code = Keys.field(event, 9)
+        let switch_key = if modifier == COMMAND { code == 55 || code == 54 } else { code == 58 || code == 61 }
+        let cycling = mode == CYCLE || mode == APP_CYCLE || mode == FILTER
+        let fast = mode == SEARCH && state.read_at(FN_HELD) != 0
+        if (cycling && switch_key && flags & modifier == 0) || (fast && code == 63 && flags & FN == 0) {
+            let _ = enqueue(tap, COMMIT, 0)
+        }
+        return event
+    }
+    let raw = Keys.field(event, 9)
+    if raw < 0 || raw >= 128 { return event }
+    let code = raw.to_u64()
+    let consumed = state.read_at(PRESSED + code) != 0
+    if kind == 11 {
+        state.write_at(PRESSED + code, 0)
+        return if consumed { 0 } else { event }
+    }
+    if kind != 10 || state.read_at(PAUSED) != 0 { return event }
+    let repeat = Keys.field(event, 8) != 0
+    if repeat && !consumed { return event }
+    let flags = Keys.flags(event)
+    if mode == IDLE && !repeat && state.read_at(FN_ENABLED) != 0 && starts_fast(code, flags) {
+        // Validate the text before committing either entry of this two-command chord.
+        let tail = state.read_at(TAIL)
+        if enqueue(tap, FAST, 0) {
+            if enqueue(tap, TYPE, event) {
+                state.write_at(FN_HELD, 1)
+                state.write_at(PRESSED + code, 1)
+                return 0
+            }
+            state.write_at(TAIL, tail)
+            state.write_at(MODE, IDLE)
+        }
+        return event
+    }
+    let action = shortcut(mode, modifier, code, flags)
+    if repeat && action != NEXT && action != PREV && action != TYPE && action != BACK { return 0 }
+    if action == PASS || !enqueue(tap, action, event) {
+        // A full queue must not turn a letter into a foreground shortcut.
+        let room = (state.read_at(TAIL) + 2) % SLOTS != state.read_at(HEAD)
+        if action != PASS && mode != IDLE && !room {
+            state.write_at(PRESSED + code, 1)
+            return 0
+        }
+        state.write_at(PRESSED + code, 0)
+        return event
+    }
+    state.write_at(PRESSED + code, 1)
+    0
+}
+
+@c_fn("vena_key_event")
+pub fn vena_key_event(_proxy: u64, kind: u32, event: u64, tap: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { Keys } {
+            let state = std.ffi.MutPtr.from_raw<u64>(tap)
+            let was_empty = state.read_at(HEAD) == state.read_at(TAIL)
+            let result = filter_key(kind, event, tap)
+            // Wake nextEventMatchingMask once for a whole batch.
+            if was_empty && state.read_at(HEAD) != state.read_at(TAIL) && state.read_at(WAKE) != 0 {
+                Keys.post(Obj { raw: state.read_at(APPLICATION) }, state.read_at(WAKE), true)
+            }
+            result
+        }
+    }
+}
+
+priv fn prepare_wake(tap: u64) needs { Kit, Keys, std.Unsafe } {
+    let state = std.ffi.MutPtr.from_raw<u64>(tap)
+    let app = msg(Kit.cls(c"NSApplication"), c"sharedApplication")
+    let wake = Keys.wake_event(Obj { raw: Kit.cls(c"NSEvent") }, 15, Point { x: 0.0, y: 0.0 }, 0, 0.0, 0, 0, 0, 0, 0)
+    state.write_at(APPLICATION, app)
+    state.write_at(WAKE, Kit.retain(wake))
+}
+
+priv fn listen() -> u64 needs { Kit, Keys, std.Unsafe } {
+    let tap = Keys.alloc(QUEUE + SLOTS * STRIDE, 8)
+    if tap == 0 { return 0 }
+    // Session head, active tap. Only key-down, key-up and flags-changed.
+    let port = Keys.create(1, 0, 0, 0x1C00, Keys.callback(), tap)
+    if port == 0 {
+        Keys.free(tap)
+        return 0
+    }
+    let source = Keys.source(0, port, 0)
+    if source == 0 {
+        Keys.release(port)
+        Keys.free(tap)
+        return 0
+    }
+    let state = std.ffi.MutPtr.from_raw<u64>(tap)
+    prepare_wake(tap)
+    state.write_at(PORT, port)
+    state.write_at(MODIFIER, COMMAND)
+    Keys.add(Keys.main_loop(), source, ns("kCFRunLoopDefaultMode"))
+    Keys.release(source)
+    Keys.enable(port, true)
+    tap
+}
+
+priv fn fast_search(tap: u64, enabled: bool) needs { std.Unsafe } {
+    if tap != 0 { std.ffi.MutPtr.from_raw<u64>(tap).write_at(FN_ENABLED, if enabled { 1 } else { 0 }) }
+}
+
+priv fn configure(tap: u64, mode: str, option: bool, paused: bool) needs { std.Unsafe } {
+    if tap == 0 { return }
+    let state = std.ffi.MutPtr.from_raw<u64>(tap)
+    state.write_at(MODIFIER, if option { OPTION } else { COMMAND })
+    state.write_at(PAUSED, if paused { 1 } else { 0 })
+    if paused {
+        state.write_at(FN_HELD, 0)
+        state.write_at(HEAD, state.read_at(TAIL))
+        state.write_at(MODE, IDLE)
+    } else if state.read_at(HEAD) == state.read_at(TAIL) {
+        let current = match mode {
+            "search" => SEARCH
+            "filter" => FILTER
+            "recent" => CYCLE
+            "app" => APP_CYCLE
+            _ => if sidebar(mode) { SIDEBAR } else { IDLE }
+        }
+        state.write_at(MODE, current)
+        if current != SEARCH { state.write_at(FN_HELD, 0) }
+    }
+}
+
+priv fn read_key(tap: u64) -> str needs { Kit, Keys, std.Unsafe } {
+    if tap == 0 { return "" }
+    let state = std.ffi.MutPtr.from_raw<u64>(tap)
+    let head = state.read_at(HEAD)
+    if head == state.read_at(TAIL) { return "" }
+    let slot = QUEUE + head * STRIDE
+    let action = state.read_at(slot)
+    state.write_at(HEAD, (head + 1) % SLOTS)
+    if action == TYPE {
+        let s = Keys.string(0, tap + (slot + 2) * 8, state.read_at(slot + 1))
+        state.write_at(slot + 2, 0)
+        state.write_at(slot + 3, 0)
+        if s == 0 { return "" }
+        defer Keys.release(s)
+        return "type${text(s)}"
+    }
+    if action == FAST { return "fast" }
+    if action > PICK { return "pick${action - PICK}" }
+    let names: [str; 15] = ["", "next", "prev", "app", "apprev", "commit", "search", "accept", "cancel",
+        "close", "minimize", "hide", "quit", "backspace", "clear"]
+    names[action].clone()
+}
