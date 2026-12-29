@@ -18,6 +18,8 @@ make app
 open dist/Vena.app
 ```
 
+With Xcode 26 or later selected, `make app` compiles the layered Icon Composer artwork and a compatible icon for macOS 15. With only Command Line Tools, it uses the SVG fallback.
+
 By default, `make app` signs the bundle ad hoc and verifies the build. If you have an Apple Development certificate, pass `SIGN` instead. Keep the same signing identity and app path across rebuilds so macOS keeps Accessibility permission.
 
 ```sh
@@ -98,6 +100,8 @@ Vena keeps window titles and recent search choices in memory until you quit. Ven
 Vena reads only window layer, process ID, and bounds from Core Graphics for ordering hints. It never requests Screen Recording access. The `./vena --diagnose` command omits window titles. All screenshots in `docs/` use sample titles.
 
 ## Limitations
+
+Vena tracks window changes through Accessibility notifications and refreshes affected apps the next time you open the switcher. The list stays fixed while you switch. Apps that miss notifications can take up to eight seconds to refresh on a subsequent opening.
 
 Vena lists only windows that each app exposes through the macOS Accessibility API. Slow or inaccessible apps appear as app-only entries without individual windows.
 

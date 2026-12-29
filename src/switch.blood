@@ -3,6 +3,7 @@ namespace vena
 /// The catalog owns the native references. A picker only borrows a frozen
 /// selection of them, so focus changes cannot reorder a list under a finger.
 priv struct Session {
+    priv watches: Vec<Watch> = []
     priv catalog: Vec<Row> = []
     priv picker: Picker = Picker {}
     priv panel: u64 = 0
@@ -33,8 +34,8 @@ priv fn promote(mut rows: Vec<Row>, index: u64) {
     rows[0] = item
 }
 
-priv fn refresh(mut s: Session) needs { Kit, AX } {
-    let fresh = scan()
+priv fn refresh(mut s: Session, force: bool) needs { Kit, AX } {
+    let fresh = scan(s.catalog, mut s.watches, true, force)
     let order: Vec<(u64, u64)> = []
     for i in 0..fresh.len() {
         let rank = s.catalog.len() + i + 1
@@ -70,12 +71,14 @@ priv fn dismiss(mut s: Session) needs { Kit } {
 priv fn begin(mut s: Session, mode: str, reverse: bool) needs { Kit, AX, UI } {
     let now = millis()
     if s.picker.mode.is_empty() {
-        if now > s.scanned + 900 || s.catalog.is_empty() || front_pid() != s.catalog[0].pid {
-            refresh(mut s)
-        } else {
-            let index = front_index(s.catalog)
-            if index == s.catalog.len() { refresh(mut s) } else { promote(mut s.catalog, index) }
+        let index = front_index(s.catalog)
+        let force = s.scanned == 0 || index == s.catalog.len()
+        promote(mut s.catalog, index)
+        let stale = s.watches.is_empty() && now >= s.scanned + 900
+        for watch in s.watches {
+            if needs_scan(watch, now, changed(watch)) { stale = true; break }
         }
+        if force || stale { refresh(mut s, force) }
     }
     s.acted = false
     picker_start(mut s.picker, mode, s.catalog, reverse)
@@ -135,7 +138,7 @@ priv fn command(mut s: Session, key: str) needs { Kit, AX, UI } {
         if i >= s.picker.items.len() { return }
         s.acted = true
         if !perform(s.picker.items[i], key) { return }
-        refresh(mut s)
+        refresh(mut s, true)
         picker_filter(mut s.picker, s.catalog)
         if !s.picker.items.is_empty() { s.picker.selected = std.num.min(i, s.picker.items.len() - 1) }
     } else if key.starts_with("type") || key == "backspace" || key == "clear" {

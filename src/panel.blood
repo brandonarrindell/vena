@@ -14,6 +14,7 @@ priv extern service UI {
     @objc("initWithFrame:") fn view(obj: Obj, move at: Rect) -> u64
     @objc("setFrame:") fn place(view: Obj, move at: Rect)
     @objc("setCornerRadius:") fn radius(layer: Obj, amount: f64)
+    @objc("monospacedDigitSystemFontOfSize:weight:") fn digits(cls: Obj, size: f64, weight: f64) -> u64
     @objc("systemFontOfSize:weight:") fn font(cls: Obj, size: f64, weight: f64) -> u64
 }
 
@@ -93,6 +94,7 @@ priv fn new_panel(at: Rect) -> u64 needs { Kit, UI } {
 priv fn rounded(view: u64, radius: f64) -> u64 needs { Kit, UI } {
     let _ = msg1(view, c"setWantsLayer:", 1)
     let layer = msg(view, c"layer")
+    if radius > 0.0 { let _ = msg1(layer, c"setCornerCurve:", ns("continuous")) }
     UI.radius(Obj { raw: layer }, radius)
     let _ = msg1(layer, c"setMasksToBounds:", 1)
     layer
@@ -116,7 +118,10 @@ priv fn label(parent: u64, index: u64, at: Rect, s: str, color: u64, size: f64, 
     let field = slot(parent, index)
     if field == 0 {
         field = msg1(Kit.cls(c"NSTextField"), c"labelWithString:", ns(""))
-        let _ = msg1(field, c"setFont:", UI.font(Obj { raw: Kit.cls(c"NSFont") }, size, weight))
+        let fonts = Obj { raw: Kit.cls(c"NSFont") }
+        // Only counts and shortcut hints are right-aligned.
+        let font = if alignment == 2 { UI.digits(fonts, size, weight) } else { UI.font(fonts, size, weight) }
+        let _ = msg1(field, c"setFont:", font)
         let _ = msg1(field, c"setAlignment:", alignment)
         let _ = msg1(field, c"setMaximumNumberOfLines:", 1)
         let _ = msg1(field, c"setLineBreakMode:", 4)
@@ -243,6 +248,12 @@ priv fn panel_row(strip: u64, w: f64, row: Row, mode: str, index: u64, selected:
     let app_only = row.title.is_empty() || row.title == row.app
     let title = if app_only { row.app.clone() } else { row.title.clone() }
     let subtitle = if side || app_only || mode == "app" { "" } else { row.app.clone() }
+    let description = if app_only { title.clone() } else { "$title, ${row.app}" }
+    if !state.is_empty() { description.push(", $state") }
+    if !key.is_empty() && mode != "search" { description.push(", shortcut $key") }
+    let _ = msg1(strip, c"setAccessibilityLabel:", ns(description))
+    let _ = msg1(strip, c"setAccessibilitySelected:", if selected { 1 } else { 0 })
+    let _ = msg1(strip, c"setAccessibilityIndex:", index)
     let dimmed = !palette.contrast && !selected && !state.is_empty()
     glyph(strip, Rect { x: 9.0, y: 5.0, w: 24.0, h: 24.0 }, msg(row.owner, c"icon"), 0)
     UI.opacity(Obj { raw: slot(strip, 0) }, if dimmed { 0.58 } else { 1.0 })
@@ -349,6 +360,10 @@ priv fn layout(panel: u64, rows: Vec<Row>, selected: u64, mode: str, query: str,
         if strip == 0 {
             strip = child(canvas, c"NSView", rect)
             let _ = rounded(strip, PANEL_RADIUS - INSET)
+            // A window is a single selection, including its icon and shortcut.
+            let _ = msg1(strip, c"setAccessibilityElement:", 1)
+            let _ = msg1(strip, c"setAccessibilityRole:", ns("AXRow"))
+            let _ = msg1(strip, c"setAccessibilityChildren:", msg(Kit.cls(c"NSArray"), c"array"))
         }
         UI.place(Obj { raw: strip }, rect)
         panel_row(strip, rect.w, rows[i], mode, i, i == selected, palette)

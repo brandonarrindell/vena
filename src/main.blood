@@ -20,7 +20,8 @@ priv fn menu_action(tag: u64, mut settings: Settings) needs { Kit, HostUI } {
 
 priv fn diagnose() -> u8 needs { Kit, AX, std.sys.Stdio } {
     let start = millis()
-    let rows = scan()
+    let watches: Vec<Watch> = []
+    let rows = scan([], mut watches, false, true)
     defer dispose(rows)
     let windows: u64 = 0
     for r in rows { if r.window != 0 { windows += 1 } }
@@ -33,6 +34,7 @@ priv fn run(app: u64, preview: bool)
 {
     let settings = preferences()
     let (status, target) = status_item()
+    let center = watch_workspace(target)
     let conflict = contexts_running()
     let allowed = trusted()
     let tap: u64 = 0
@@ -40,6 +42,7 @@ priv fn run(app: u64, preview: bool)
     let check_at: u64 = 0
     let session = Session {}
     defer dispose(session.catalog)
+    defer unwatch_all(mut session.watches)
     let mode = ns("kCFRunLoopDefaultMode")
     let date = Obj { raw: Kit.cls(c"NSDate") }
     update_menu(status, target, settings, conflict, false, allowed)
@@ -52,7 +55,7 @@ priv fn run(app: u64, preview: bool)
     // should only need a focus request, even on the first use.
     if !conflict || preview {
         let cold = Kit.pool()
-        refresh(mut session)
+        refresh(mut session, true)
         session.panel = layout(0, session.catalog, 0, "recent", "", false)
         Kit.drain(cold)
     }
@@ -63,6 +66,7 @@ priv fn run(app: u64, preview: bool)
         defer Kit.drain(pool)
         let now = millis()
         if preview && now >= until { break }
+        if workspace_changed(target) { session.scanned = 0 }
         let tag = choice(target)
         if tag == 9 { break }
         if tag > 0 {
@@ -80,9 +84,13 @@ priv fn run(app: u64, preview: bool)
                 dismiss(mut session)
                 session.scanned = 0
             }
+            if paused && !session.watches.is_empty() {
+                unwatch_all(mut session.watches)
+                session.scanned = 0
+            }
             if !paused && tap == 0 {
                 if session.panel == 0 {
-                    refresh(mut session)
+                    refresh(mut session, true)
                     session.panel = layout(0, session.catalog, 0, "recent", "", false)
                 }
                 tap = listen()
@@ -120,6 +128,7 @@ priv fn run(app: u64, preview: bool)
     dismiss(mut session)
     let _ = msg1(msg(Kit.cls(c"NSStatusBar"), c"systemStatusBar"), c"removeStatusItem:", status)
     Kit.release(status)
+    let _ = msg1(center, c"removeObserver:", target)
     Kit.release(target)
 }
 

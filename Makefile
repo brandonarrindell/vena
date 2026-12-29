@@ -5,10 +5,19 @@ ICON := dist/Vena.iconset
 SOURCES := $(filter-out %_tests.blood,$(wildcard src/*.blood))
 
 .PHONY: app verify test preview
-app: vena dist/Vena.icns macos/Info.plist
+app: vena macos/Info.plist
 	mkdir -p $(APP)/Contents/MacOS $(APP)/Contents/Resources
 	cp macos/Info.plist $(APP)/Contents/
+ifneq ($(shell xcrun --find ictool 2>/dev/null),)
+	xcrun actool macos/Vena.icon --platform macosx --target-device mac \
+	  --minimum-deployment-target 15.0 --app-icon Vena \
+	  --output-partial-info-plist dist/icon.plist --compile $(APP)/Contents/Resources
+	plutil -insert CFBundleIconName -string Vena $(APP)/Contents/Info.plist
+else
+	$(MAKE) dist/Vena.icns
+	rm -f $(APP)/Contents/Resources/Assets.car
 	cp dist/Vena.icns $(APP)/Contents/Resources/
+endif
 	cp vena $(APP)/Contents/MacOS/Vena
 	codesign --force --timestamp=none --sign "$(SIGN)" $(APP)
 	$(MAKE) verify

@@ -1,0 +1,101 @@
+namespace vena
+
+// The AX run loop source and the picker run on the main thread. Notifications
+// only mark an app dirty. Never query AX or mutate a live picker in a callback.
+@derive(Copy) priv struct Watch {
+    priv pid: i32
+    priv observer: u64 = 0
+    priv flag: u64 = 0
+    priv complete: bool = false
+    priv checked: u64 = 0
+}
+
+@c_fn("vena_window_changed")
+pub fn vena_window_changed(_observer: u64, _element: u64, _name: u64, flag: u64) {
+    provide { std.Unsafe } {
+        provide { Kit } {
+            let _ = msg1(flag, c"setLength:", 1)
+        }
+    }
+}
+
+priv fn observe(pid: i32) -> Watch needs { Kit, AX } {
+    let watch = Watch { pid }
+    let app = AX.application(pid)
+    if app == 0 { return watch }
+    defer AX.release(app)
+    let out: [u64; 1] = [0]
+    if AX.observe(pid, AX.callback(), mut out) != 0 { return watch }
+    watch.observer = out[0]
+    // A retained one-byte buffer gives refcon a stable address across scans.
+    // Its length is the pending bit, so a burst needs only one rescan.
+    watch.flag = msg(Kit.cls(c"NSMutableData"), c"new")
+    watch.complete = true
+    for name in ["AXWindowCreated", "AXUIElementDestroyed", "AXTitleChanged",
+                 "AXWindowMiniaturized", "AXWindowDeminiaturized", "AXFocusedWindowChanged"] {
+        let result = AX.subscribe(watch.observer, app, ns(name), watch.flag)
+        if result != 0 { watch.complete = false }
+        if result == -25204 { break } // Avoid repeating a stalled app's AX timeout.
+    }
+    AX.add(AX.main_loop(), AX.source(watch.observer), ns("kCFRunLoopDefaultMode"))
+    watch
+}
+
+priv fn stop_observing(watch: Watch) needs { Kit, AX } {
+    // Releasing the observer detaches its source before freeing callback data.
+    if watch.observer != 0 { AX.release(watch.observer) }
+    Kit.release(watch.flag)
+}
+
+priv fn unwatch_all(mut watches: Vec<Watch>) needs { Kit, AX } {
+    for watch in watches { stop_observing(watch) }
+    watches.clear()
+}
+
+priv fn changed(watch: Watch) -> bool needs { Kit } {
+    msg(watch.flag, c"length") != 0
+}
+
+// Some apps accept notifications but occasionally miss an event. Bound
+// staleness even there, and keep the old polling interval for partial support.
+priv fn needs_scan(watch: Watch, now: u64, dirty: bool) -> bool {
+    let interval: u64 = if watch.complete { 8000 } else { 900 }
+    dirty || watch.checked == 0 || now >= watch.checked + interval
+}
+
+// The workspace owns the application roster. A Space change can also
+// invalidate which windows the same applications expose.
+@c_fn("vena_workspace_changed")
+pub fn vena_workspace_changed(target: u64, _selector: u64, _note: u64) {
+    provide { std.Unsafe } {
+        provide { Kit, HostUI } {
+            HostUI.set(target, Kit.sel(c"workspaceChanged:"), ns("dirty"), 1)
+        }
+    }
+}
+
+priv fn watch_workspace(target: u64) -> u64 needs { Kit, HostUI } {
+    let center = msg(workspace(), c"notificationCenter")
+    for name in ["NSWorkspaceDidLaunchApplicationNotification", "NSWorkspaceDidTerminateApplicationNotification",
+                 "NSWorkspaceDidHideApplicationNotification", "NSWorkspaceDidUnhideApplicationNotification",
+                 "NSWorkspaceActiveSpaceDidChangeNotification"] {
+        HostUI.subscribe(Obj { raw: center }, target, Kit.sel(c"workspaceChanged:"), ns(name), 0)
+    }
+    center
+}
+
+priv fn workspace_changed(target: u64) -> bool needs { Kit, HostUI } {
+    let key = Kit.sel(c"workspaceChanged:")
+    if HostUI.get(target, key) == 0 { return false }
+    HostUI.set(target, key, 0, 1)
+    true
+}
+
+priv fn replace_watches(mut watches: Vec<Watch>, next: Vec<Watch>) needs { Kit, AX } {
+    for old in watches {
+        let kept = for watch in next { if watch.pid == old.pid { break true } } else { false }
+        if !kept { stop_observing(old) }
+    }
+    watches.clear()
+    for watch in next { watches.push(watch) }
+}

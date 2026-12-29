@@ -6,6 +6,8 @@ priv extern service HostUI {
     fn subclass(parent: u64, name: std.ffi.CStr, extra: u64) -> u64 = "objc_allocateClassPair"
     fn register(c: u64) = "objc_registerClassPair"
     fn add(c: u64, selector: u64, f: std.ffi.CFn<fn(u64, u64, u64) -> ()>, types: std.ffi.CStr) -> u8 = "class_addMethod"
+    @objc("addObserver:selector:name:object:") fn subscribe(center: Obj, observer: u64, selector: u64, name: u64, object: u64)
+    @c_symbol("vena_workspace_changed") fn workspace_handler() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>
     @c_symbol("vena_menu") fn handler() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>
     @objc("statusItemWithLength:") fn status(bar: Obj, w: f64) -> u64
     @objc("addItemWithTitle:action:keyEquivalent:") fn item(menu: Obj, name: u64, action: u64, key: u64) -> u64
@@ -78,6 +80,7 @@ priv fn choice(target: u64) -> u64 needs { Kit, HostUI } {
 priv fn status_item() -> (u64, u64) needs { Kit, HostUI } {
     let cls = HostUI.subclass(Kit.cls(c"NSObject"), c"VenaMenuTarget", 0)
     let _ = HostUI.add(cls, Kit.sel(c"choose:"), HostUI.handler(), c"v@:@")
+    let _ = HostUI.add(cls, Kit.sel(c"workspaceChanged:"), HostUI.workspace_handler(), c"v@:@")
     HostUI.register(cls)
     let target = msg(cls, c"new")
     let bar = msg(Kit.cls(c"NSStatusBar"), c"systemStatusBar")

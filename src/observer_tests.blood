@@ -1,0 +1,33 @@
+namespace vena
+
+test "notifications invalidate immediately and unsupported apps keep the short fallback" {
+    let watch = Watch { pid: 1, checked: 100, complete: true }
+    assert needs_scan(watch, 101, true)
+    assert !needs_scan(watch, 1000, false)
+    assert needs_scan(watch, 8100, false)
+    watch.complete = false
+    assert !needs_scan(watch, 999, false)
+    assert needs_scan(watch, 1000, false)
+    assert needs_scan(Watch { pid: 2 }, 1, false)
+}
+
+test "a retained watch coalesces events across catalog refreshes and leaves with its app" {
+    provide { std.Unsafe } {
+        provide { Kit, AX } {
+            let pool = Kit.pool()
+            defer Kit.drain(pool)
+            let watches: Vec<Watch> = []
+            let first = Watch { pid: 1, flag: msg(Kit.cls(c"NSMutableData"), c"new") }
+            let other = Watch { pid: 2, flag: msg(Kit.cls(c"NSMutableData"), c"new") }
+            replace_watches(mut watches, [first, other])
+            assert watches.len() == 2 && !changed(watches[0])
+            vena_window_changed(0, 0, 0, first.flag)
+            vena_window_changed(0, 0, 0, first.flag)
+            assert changed(watches[0]) && !changed(watches[1])
+            replace_watches(mut watches, [first])
+            assert watches.len() == 1 && changed(watches[0])
+            unwatch_all(mut watches)
+            assert watches.is_empty()
+        }
+    }
+}
