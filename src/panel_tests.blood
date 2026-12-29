@@ -38,3 +38,40 @@ test "row hints match absolute quick picks and disappear for text entry" {
         assert row_key(mode, 0) == ""
     }
 }
+
+test "a prewarmed panel reuses its canvas until the accessibility surface changes" {
+    provide { std.Unsafe } {
+        provide { Kit, UI } {
+            let pool = Kit.pool()
+            defer Kit.drain(pool)
+            let _ = msg(Kit.cls(c"NSApplication"), c"sharedApplication")
+            let frame = Rect { x: 0.0, y: 0.0, w: 682.0, h: 326.0 }
+            let panel = new_panel(frame)
+            defer Kit.release(panel)
+            let canvas = panel_canvas(panel, frame, surface_class(false), false)
+            let host = msg(panel, c"contentView")
+            let glass = Kit.cls(c"NSGlassEffectView")
+            assert canvas != 0 && canvas != host
+            if glass != 0 {
+                assert msg(host, c"class") == glass
+                assert msg(host, c"contentView") == canvas
+            } else {
+                assert msg(host, c"class") == Kit.cls(c"NSVisualEffectView")
+            }
+            frame.h = 88.0
+            UI.resize(Obj { raw: panel }, frame, false)
+            assert panel_canvas(panel, frame, surface_class(false), true) == canvas
+            assert Kit.frame(Obj { raw: canvas }).h == frame.h
+            let solid = panel_canvas(panel, frame, surface_class(true), true)
+            assert solid == msg(panel, c"contentView")
+            assert msg(solid, c"class") == Kit.cls(c"NSView")
+            assert panel_canvas(panel, frame, surface_class(true), false) == solid
+            let menu = Kit.cls(c"NSVisualEffectView")
+            let fallback = panel_canvas(panel, frame, menu, false)
+            assert fallback != 0 && fallback != solid
+            assert msg(msg(panel, c"contentView"), c"material") == 5
+            assert panel_canvas(panel, frame, menu, true) == fallback
+            assert msg(panel, c"isVisible") & 255 == 0
+        }
+    }
+}

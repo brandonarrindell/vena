@@ -2,7 +2,9 @@
 
 Vena is a native macOS window switcher written in [Blood](https://blood-lang.org/). Hold Command and tap Tab to view recent windows. Keep Command down and type part of an app name or window title to filter the list. Release Command to switch to the selected window. Press and release ⌘Tab quickly to switch back to the previous window without showing the list.
 
-<img src="docs/recent.png" width="682" alt="Window titles and app names in separate columns with numbered shortcuts">
+<img src="docs/recent.png" width="718" alt="Window titles and app names in separate columns with numbered shortcuts">
+
+The switcher, search, and sidebar use native Liquid Glass on macOS 26 and later and the system menu material on macOS 15. Reduce Transparency or Increase Contrast makes the panel opaque.
 
 ## Quick start
 
@@ -62,7 +64,7 @@ While you hold Command, Vena adds each letter to the filter. After the first let
 
 To search without holding Command, press ⌃Space. Type a query, then press Return or click a result to switch. Press Esc or ⌃Space to close the overlay. Press Delete to remove a character, or press ⌘Delete to clear the query.
 
-<img src="docs/search.png" width="682" alt="Vena highlights the letters bl in two window titles">
+<img src="docs/search.png" width="718" alt="Vena highlights the letters bl in two window titles">
 
 Search ignores spaces and checks both app names and window titles. Ranking favors word initials and consecutive letters. For queries of up to three characters, Vena remembers your choice during the current session.
 
@@ -83,7 +85,7 @@ When you open search with ⌃Space, you can omit Option and press ⌘W, ⌘M, �
 
 Hold the pointer at the right edge of a display to open an alphabetical window sidebar. Click a row to switch, or move the pointer away to close it.
 
-<img src="docs/right.png" width="286" alt="Compact Vena right edge sidebar with windows grouped by app">
+<img src="docs/right.png" width="304" alt="Compact Vena right edge sidebar with windows grouped by app">
 
 Use the menu bar to move the sidebar to the left edge or turn it off. You can also switch the modifier key from Command to Option, pause Vena, or turn on **Open at Login**.
 

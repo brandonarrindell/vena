@@ -1,0 +1,51 @@
+namespace vena
+
+priv const PANEL_RADIUS: f64 = 22.0
+
+// Runtime lookup keeps the binary loadable on macOS 15.
+priv fn surface_class(solid: bool) -> u64 needs { Kit } {
+    if solid { return Kit.cls(c"NSView") }
+    let glass = Kit.cls(c"NSGlassEffectView")
+    if glass != 0 { glass } else { Kit.cls(c"NSVisualEffectView") }
+}
+
+/// Reuse the prewarmed controls until the accessibility settings change
+/// which material the panel needs.
+priv fn panel_canvas(panel: u64, frame: Rect, kind: u64, dark: bool) -> u64 needs { Kit, UI } {
+    let solid = kind == Kit.cls(c"NSView")
+    let menu = kind == Kit.cls(c"NSVisualEffectView")
+    let host = msg(panel, c"contentView")
+    if msg(host, c"class") != kind {
+        let inner = Rect { x: 0.0, y: 0.0, w: frame.w, h: frame.h }
+        host = Kit.auto(UI.view(Obj { raw: msg(kind, c"alloc") }, inner))
+        if !solid {
+            let canvas = Kit.auto(UI.view(Obj { raw: msg(Kit.cls(c"NSView"), c"alloc") }, inner))
+            let _ = msg1(canvas, c"setAutoresizingMask:", 2 | 16)
+            if !menu {
+                let _ = msg1(host, c"setStyle:", 0) // Regular
+                UI.radius(Obj { raw: host }, PANEL_RADIUS)
+                // Only contentView is guaranteed to sit inside the glass.
+                let _ = msg1(host, c"setContentView:", canvas)
+            } else {
+                let _ = msg1(host, c"setMaterial:", 5) // Menu
+                let _ = msg1(host, c"setBlendingMode:", 0) // Behind window
+                let _ = msg1(host, c"setState:", 1) // Active even without key focus
+                let _ = rounded(host, PANEL_RADIUS)
+                let _ = msg1(host, c"addSubview:", canvas)
+            }
+        }
+        let _ = msg1(panel, c"setContentView:", host)
+    }
+    if solid {
+        let background = msg(Kit.cls(c"NSColor"), c"textBackgroundColor")
+        let _ = msg1(rounded(host, PANEL_RADIUS), c"setBackgroundColor:", msg(background, c"CGColor"))
+        return host
+    }
+    if menu { return msg(msg(host, c"subviews"), c"lastObject") }
+    // Keep small text legible even over bright windows in Dark Mode.
+    let canvas = msg(host, c"contentView")
+    let black = Obj { raw: msg(Kit.cls(c"NSColor"), c"blackColor") }
+    let shade = if dark { UI.alpha(black, 0.22) } else { 0 }
+    let _ = msg1(rounded(canvas, PANEL_RADIUS), c"setBackgroundColor:", msg(shade, c"CGColor"))
+    canvas
+}

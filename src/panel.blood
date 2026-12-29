@@ -138,28 +138,27 @@ priv fn glyph(parent: u64, at: Rect, image: u64, tint: u64) needs { Kit, UI } {
     if tint != 0 { let _ = msg1(icon, c"setContentTintColor:", tint) }
 }
 
-priv fn search_header(parent: u64, w: f64, query: str, rows: Vec<Row>, mode: str, selected: u64) needs { Kit, UI } {
-    let colors = Kit.cls(c"NSColor")
-    let muted = msg(colors, c"secondaryLabelColor")
+priv fn search_header(parent: u64, w: f64, query: str, rows: Vec<Row>, mode: str, selected: u64, palette: Palette) needs { Kit, UI } {
     let magnifier = msg2(Kit.cls(c"NSImage"), c"imageWithSystemSymbolName:accessibilityDescription:", ns("magnifyingglass"), ns("Search"))
-    glyph(parent, Rect { x: 21.0, y: 10.0, w: 15.0, h: 15.0 }, magnifier, if mode == "search" || !query.is_empty() { msg(colors, c"systemPinkColor") } else { muted })
-    let ink = if query.is_empty() { muted } else { msg(colors, c"labelColor") }
+    let tint = if mode == "search" || !query.is_empty() { palette.accent } else { palette.muted }
+    glyph(parent, Rect { x: 20.0, y: 9.0, w: 18.0, h: 18.0 }, magnifier, tint)
+    let ink = if query.is_empty() { palette.muted } else { palette.ink }
     let count = rows.len()
     let title = if !query.is_empty() { query.clone() }
         else if mode == "app" && count > 0 { "Filter ${rows[0].app} windows" }
         else if mode == "recent" { "Type to filter windows" }
         else { "Search windows and apps" }
-    label(parent, 1, Rect { x: 48.0, y: 8.0, w: w - 155.0, h: 19.0 }, title, ink, 14.0, 0.0, 0)
+    label(parent, 1, Rect { x: 48.0, y: 8.0, w: w - 155.0, h: 20.0 }, title, ink, 15.0, 0.0, 0)
     let _ = msg1(slot(parent, 1), c"setLineBreakMode:", 3)
     let summary = if count == 0 { "" }
         else if query.is_empty() || count > 9 { "${selected + 1} of $count" }
         else if count == 1 { "1 result" } else { "$count results" }
-    label(parent, 2, Rect { x: w - 106.0, y: 10.0, w: 86.0, h: 16.0 }, summary, muted, 12.0, 0.0, 2)
+    label(parent, 2, Rect { x: w - 106.0, y: 10.0, w: 86.0, h: 16.0 }, summary, palette.muted, 12.0, 0.0, 2)
     let rect = Rect { x: 18.0, y: 0.0, w: w - 36.0, h: 0.5 }
     let line = slot(parent, 3)
     if line == 0 { line = child(parent, c"NSView", rect) }
     UI.place(Obj { raw: line }, rect)
-    let _ = msg1(rounded(line, 0.0), c"setBackgroundColor:", msg(msg(colors, c"separatorColor"), c"CGColor"))
+    let _ = msg1(rounded(line, 0.0), c"setBackgroundColor:", msg(msg(Kit.cls(c"NSColor"), c"separatorColor"), c"CGColor"))
 }
 
 priv fn highlight(field: u64, ranges: Vec<Range>, start: u64, accent: u64, size: f64) needs { Kit, UI } {
@@ -181,16 +180,40 @@ priv fn row_key(mode: str, index: u64) -> str {
     if (mode == "recent" || mode == "app") && index < 9 { "${index + 1}" } else { "" }
 }
 
-// Layer colors and blended text are resolved outside the AppKit draw pass.
-// Use the panel's own appearance, including high-contrast variants.
-priv fn contrast_base(panel: u64) -> u64 needs { Kit } {
+@derive(Copy) priv struct Palette {
+    priv solid: bool
+    priv contrast: bool
+    priv dark: bool
+    priv ink: u64
+    priv muted: u64
+    priv accent: u64
+    priv selection: u64
+    priv strong_ink: u64
+}
+
+// Resolve colors once per layout so the prewarmed panel follows changes to
+// appearance and accessibility settings between invocations.
+priv fn panel_palette(panel: u64) -> Palette needs { Kit, UI } {
+    let workspace = msg(Kit.cls(c"NSWorkspace"), c"sharedWorkspace")
+    let contrast = msg(workspace, c"accessibilityDisplayShouldIncreaseContrast") & 255 != 0
+    let strong = contrast || msg(workspace, c"accessibilityDisplayShouldDifferentiateWithoutColor") & 255 != 0
     let light = ns("NSAppearanceNameAqua")
     let dark = ns("NSAppearanceNameDarkAqua")
     let names = msg1(msg1(Kit.cls(c"NSArray"), c"arrayWithObject:", light), c"arrayByAddingObject:", dark)
     let match_name = msg1(msg(panel, c"effectiveAppearance"), c"bestMatchFromAppearancesWithNames:", names)
+    let is_dark = msg1(match_name, c"isEqualToString:", dark) & 255 != 0
     let colors = Kit.cls(c"NSColor")
-    if msg1(match_name, c"isEqualToString:", dark) & 255 != 0 { msg(colors, c"whiteColor") }
-    else { msg(colors, c"blackColor") }
+    let ink = if is_dark { msg(colors, c"whiteColor") } else { msg(colors, c"blackColor") }
+    let rose = Obj { raw: msg(colors, c"systemPinkColor") }
+    Palette {
+        contrast, ink, dark: is_dark,
+        solid: contrast || msg(workspace, c"accessibilityDisplayShouldReduceTransparency") & 255 != 0,
+        muted: if contrast { ink } else { UI.alpha(Obj { raw: ink }, 0.82) },
+        accent: if contrast { ink } else { UI.blend(rose, if is_dark { 0.72 } else { 0.58 }, ink) },
+        selection: if strong { msg(colors, c"selectedContentBackgroundColor") }
+            else { UI.alpha(rose, if is_dark { 0.20 } else { 0.13 }) },
+        strong_ink: if strong { msg(colors, c"alternateSelectedControlTextColor") } else { 0 }
+    }
 }
 
 priv fn status_icon(strip: u64, right: f64, state: str, muted: u64) needs { Kit, UI } {
@@ -208,31 +231,19 @@ priv fn status_icon(strip: u64, right: f64, state: str, muted: u64) needs { Kit,
     }
 }
 
-priv fn needs_strong_selection() -> bool needs { Kit } {
-    let workspace = msg(Kit.cls(c"NSWorkspace"), c"sharedWorkspace")
-    msg(workspace, c"accessibilityDisplayShouldIncreaseContrast") & 255 != 0 ||
-        msg(workspace, c"accessibilityDisplayShouldDifferentiateWithoutColor") & 255 != 0
-}
-
-priv fn panel_row(strip: u64, w: f64, row: Row, mode: str, index: u64, selected: bool, base: u64) needs { Kit, UI } {
+priv fn panel_row(strip: u64, w: f64, row: Row, mode: str, index: u64, selected: bool, palette: Palette) needs { Kit, UI } {
     let side = sidebar(mode)
-    let colors = Kit.cls(c"NSColor")
-    let dark = base == msg(colors, c"whiteColor")
-    let rose = Obj { raw: msg(colors, c"systemPinkColor") }
-    // Keep selection visible without an outline when color cues are unavailable.
-    let strong = selected && needs_strong_selection()
-    let ink = if strong { msg(colors, c"alternateSelectedControlTextColor") } else { msg(colors, c"labelColor") }
-    let muted = if strong { ink } else { msg(colors, c"secondaryLabelColor") }
-    let fill = if strong { msg(colors, c"selectedContentBackgroundColor") }
-        else if selected { UI.alpha(rose, if dark { 0.20 } else { 0.13 }) }
-        else { 0 }
+    let strong = selected && palette.strong_ink != 0
+    let ink = if strong { palette.strong_ink } else { palette.ink }
+    let muted = if strong { ink } else { palette.muted }
+    let fill = if selected { palette.selection } else { 0 }
     let _ = msg1(msg(strip, c"layer"), c"setBackgroundColor:", msg(fill, c"CGColor"))
     let state = if row.minimized { "Minimized" } else if row.hidden { "Hidden" } else { "" }
     let key = if mode == "search" && selected { "↵" } else { row_key(mode, index) }
     let app_only = row.title.is_empty() || row.title == row.app
     let title = if app_only { row.app.clone() } else { row.title.clone() }
     let subtitle = if side || app_only || mode == "app" { "" } else { row.app.clone() }
-    let dimmed = !selected && !state.is_empty()
+    let dimmed = !palette.contrast && !selected && !state.is_empty()
     glyph(strip, Rect { x: 9.0, y: 5.0, w: 24.0, h: 24.0 }, msg(row.owner, c"icon"), 0)
     UI.opacity(Obj { raw: slot(strip, 0) }, if dimmed { 0.58 } else { 1.0 })
 
@@ -252,7 +263,7 @@ priv fn panel_row(strip: u64, w: f64, row: Row, mode: str, index: u64, selected:
     let _ = msg1(field, c"setLineBreakMode:", if path { 5 } else { 4 })
     if !side && !row.highlights.is_empty() {
         let title_start = msg(ns(row.app), c"length") + 1
-        let accent = if strong { ink } else { UI.blend(rose, 0.58, base) }
+        let accent = if strong { ink } else { palette.accent }
         if app_only { highlight(field, row.highlights, 0, accent, 13.0) }
         else {
             highlight(name, row.highlights, 0, accent, 13.0)
@@ -298,52 +309,49 @@ priv fn layout(panel: u64, rows: Vec<Row>, selected: u64, mode: str, query: str,
     let w = if panel == 0 { new_panel(frame) } else { panel }
     if !same { let _ = msg1(w, c"setIdentifier:", ns(mode)) }
     UI.resize(Obj { raw: w }, frame, false)
-    let content = msg(w, c"contentView")
-    if panel == 0 {
-        let obj = Obj { raw: msg(Kit.cls(c"NSVisualEffectView"), c"alloc") }
-        let inner = Rect { x: 0.0, y: 0.0, w: frame.w, h: frame.h }
-        content = Kit.auto(UI.view(obj, inner))
-        let _ = msg1(content, c"setMaterial:", 5)
-        let _ = msg1(content, c"setState:", 1)
-        let _ = rounded(content, 16.0)
-        let canvas = child(content, c"NSView", inner)
-        let _ = msg1(canvas, c"setAutoresizingMask:", 2 | 16)
-        let _ = child(canvas, c"NSView", inner)
-        label(canvas, 1, Rect { x: INSET, y: 16.0, w: frame.w - 2.0 * INSET, h: 17.0 }, "", msg(Kit.cls(c"NSColor"), c"secondaryLabelColor"), 13.0, 0.0, 1)
+    // Resolve layer colors in the window's appearance outside AppKit's draw pass.
+    let appearances = Kit.cls(c"NSAppearance")
+    let previous = msg(appearances, c"currentDrawingAppearance")
+    let _ = msg1(appearances, c"setCurrentAppearance:", msg(w, c"effectiveAppearance"))
+    defer { let _ = msg1(appearances, c"setCurrentAppearance:", previous) }
+
+    let palette = panel_palette(w)
+    let canvas = panel_canvas(w, frame, surface_class(palette.solid), palette.dark)
+    if slot(canvas, 0) == 0 {
+        let _ = child(canvas, c"NSView", Kit.frame(Obj { raw: canvas }))
+        label(canvas, 1, Rect { x: INSET, y: 16.0, w: frame.w - 2.0 * INSET, h: 17.0 }, "", palette.muted, 13.0, 0.0, 1)
         let _ = msg1(slot(canvas, 1), c"setAutoresizingMask:", 2)
-        let _ = msg1(w, c"setContentView:", content)
     }
-    let canvas = msg(msg(content, c"subviews"), c"lastObject")
     let bar = slot(canvas, 0)
     let _ = msg1(bar, c"setHidden:", if header(mode) > 0.0 { 0 } else { 1 })
     if header(mode) > 0.0 {
         UI.place(Obj { raw: bar }, Rect { x: 0.0, y: frame.h - header(mode), w: frame.w, h: header(mode) })
-        search_header(bar, frame.w, query, rows, mode, selected)
+        search_header(bar, frame.w, query, rows, mode, selected, palette)
     }
     let empty = slot(canvas, 1)
     if rows.is_empty() {
         let message = if query.is_empty() { "No windows available" }
             else if mode == "filter" { "No matches. Press ⇧⌫ to clear the filter." }
             else { "No matches. Press ⌘⌫ to clear the search." }
+        let _ = msg1(empty, c"setTextColor:", palette.muted)
         let _ = msg1(empty, c"setStringValue:", ns(message))
     }
     let _ = msg1(empty, c"setHidden:", if rows.is_empty() { 0 } else { 1 })
     let capacity = ((frame.h - 2.0 * INSET - header(mode)) / LINE_HEIGHT).to_u64()
     let start = first_visible(first, rows.len(), selected, capacity)
-    let _ = msg1(content, c"setIdentifier:", ns("$start"))
+    let _ = msg1(msg(w, c"contentView"), c"setIdentifier:", ns("$start"))
     let y = frame.h - INSET - header(mode)
     let end = std.num.min(start + capacity, rows.len())
-    let base = contrast_base(w)
     for i in start..end {
         y -= LINE_HEIGHT
         let rect = Rect { x: INSET, y, w: frame.w - INSET * 2.0, h: LINE_HEIGHT }
         let strip = slot(canvas, 2 + i - start)
         if strip == 0 {
             strip = child(canvas, c"NSView", rect)
-            let _ = rounded(strip, 8.0)
+            let _ = rounded(strip, PANEL_RADIUS - INSET)
         }
         UI.place(Obj { raw: strip }, rect)
-        panel_row(strip, rect.w, rows[i], mode, i, i == selected, base)
+        panel_row(strip, rect.w, rows[i], mode, i, i == selected, palette)
     }
     let subviews = msg(canvas, c"subviews")
     while msg(subviews, c"count") > 2 + end - start {
