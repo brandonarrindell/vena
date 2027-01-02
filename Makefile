@@ -1,4 +1,4 @@
-BLOOD ?= $(or $(wildcard $(HOME)/.blood/toolchains/v0.0.23/blood),blood)
+BLOOD ?= $(or $(wildcard $(HOME)/.blood/toolchains/v0.0.30/blood),blood)
 SIGN ?= -
 APP := dist/Vena.app
 ICON := dist/Vena.iconset

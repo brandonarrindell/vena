@@ -8,7 +8,7 @@ The switcher, search, and sidebar use native Liquid Glass on macOS 26 and later 
 
 ## Quick start
 
-Build Vena from source on an Apple silicon Mac with macOS 15 or later. Install Xcode Command Line Tools and [Blood v0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23). The `Makefile` checks `~/.blood/toolchains/v0.0.23/blood` first, then `blood` on `PATH`. Set `BLOOD` to override the compiler path.
+Build Vena from source on an Apple silicon Mac with macOS 15 or later. Install Xcode Command Line Tools with Apple Clang 17 or later and [Blood v0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30). The `Makefile` checks `~/.blood/toolchains/v0.0.30/blood` first, then `blood` on `PATH`. Set `BLOOD` to override the compiler path.
 
 From a fresh clone, run tests, build `dist/Vena.app`, and open the app.
 
